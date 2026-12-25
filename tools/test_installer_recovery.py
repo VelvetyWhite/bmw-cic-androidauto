@@ -61,16 +61,17 @@ with tempfile.TemporaryDirectory() as tmp:
     hdd = base / "mnt/hbdebug/aap"
     flash = base / "mnt/EFS_RO/Hmi/data/ro/Plugins/AAP"
     alt = base / "mnt/hbuser/f30/ro/Plugins/AAP"
-    for folder in (pay/"cpldsp", hdd/"logs", flash, alt, base/"tmp", base/"dev/shmem"):
+    for folder in (pay/"cpldsp", pay/"fw", hdd/"logs", flash, alt, base/"tmp", base/"dev/shmem"):
         folder.mkdir(parents=True)
     for name in ("dspload", "cpldsp/dspload"):
         (pay/name).write_bytes(helper.encode())
-    for name in ("AAPlugin.so","libcicaa.so","libaahmi.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin"):
+    for name in ("AAPlugin.so","libcicaa.so","libaahmi.so","aadsp","cicaalive","aawireless","cpldsp/h264blob_2363004.bin"):
         (pay/name).write_text("new")
     for name in ("AAPlugin.xml", "AAPlugin.manifest"):
         (pay/name).write_bytes(compact_descriptor(root/"src/plugin"/name))
     (usb/"connector.txt").write_bytes(b"124\r\n")
     (pay/"cpldsp/hd.on").write_bytes(b"2363004\n")
+    (pay/"fw/rtl8821c_fw.bin").write_bytes(b"fw")
     (hdd/"logs/plugin.log").write_text("first")
     for folder in (flash,alt):
         for name in ("AAPlugin.xml","AAPlugin.manifest"):

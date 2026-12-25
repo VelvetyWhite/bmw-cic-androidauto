@@ -1,0 +1,528 @@
+/*
+ * The wireless projection protocol (WPP). See aa_wpp.h for the format.
+ *
+ * The head unit sends three messages and answers one:
+ *
+ *   1. WifiVersionRequest   when the RFCOMM connection is up
+ *   2. WifiSetupInfo        when the phone answered the version request: the
+ *                           credentials of the access point and the address of
+ *                           the projection endpoint
+ *   3. WifiStartRequest     the same endpoint, for the older phone versions
+ *   4. WifiPingResponse     for every ping of the phone
+ *
+ * The messages are protocol buffers. The code below writes the few fields that
+ * are needed; there is no protobuf library in the CIC build, and there is no
+ * need for one: the head unit only sends, and reads three numbers back.
+ */
+#include "aa_wpp.h"
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wl_log.h"
+
+#define TAG "wpp"
+
+/* ---- a small protocol buffer writer ---- */
+
+struct pb {
+    uint8_t *b;
+    size_t n;
+    size_t cap;
+    int err;
+};
+
+static void pb_free(struct pb *p)
+{
+    free(p->b);
+    p->b = NULL;
+    p->n = 0;
+    p->cap = 0;
+}
+
+static int pb_room(struct pb *p, size_t need)
+{
+    size_t cap;
+    uint8_t *b;
+    if (p->err != 0) {
+        return -1;
+    }
+    if ((p->n + need) <= p->cap) {
+        return 0;
+    }
+    cap = p->cap ? p->cap : 64;
+    while (cap < (p->n + need)) {
+        cap *= 2;
+    }
+    b = realloc(p->b, cap);
+    if (!b) {
+        p->err = 1;
+        return -1;
+    }
+    p->b = b;
+    p->cap = cap;
+    return 0;
+}
+
+static void pb_raw(struct pb *p, const void *d, size_t n)
+{
+    if (pb_room(p, n) != 0) {
+        return;
+    }
+    memcpy(p->b + p->n, d, n);
+    p->n += n;
+}
+
+static void pb_byte(struct pb *p, uint8_t v)
+{
+    pb_raw(p, &v, 1);
+}
+
+/* A variable length integer, as the protocol buffers use. */
+static void pb_varint(struct pb *p, uint64_t value)
+{
+    uint64_t v = value;
+    do {
+        uint8_t b = (uint8_t)(v & 0x7fu);
+        v >>= 7;
+        if (v != 0) {
+            b |= 0x80u;
+        }
+        pb_byte(p, b);
+    } while (v != 0);
+}
+
+/* The key of a field: the field number and the wire type. */
+static void pb_key(struct pb *p, uint32_t field, uint32_t wire)
+{
+    pb_varint(p, ((uint64_t)field << 3) | wire);
+}
+
+static void pb_int32(struct pb *p, uint32_t field, int32_t v)
+{
+    pb_key(p, field, 0);
+    pb_varint(p, (uint64_t)(int64_t)v);
+}
+
+static void pb_uint32(struct pb *p, uint32_t field, uint32_t v)
+{
+    pb_key(p, field, 0);
+    pb_varint(p, v);
+}
+
+static void pb_bytes(struct pb *p, uint32_t field, const void *d, size_t n)
+{
+    pb_key(p, field, 2);
+    pb_varint(p, n);
+    pb_raw(p, d, n);
+}
+
+static void pb_string(struct pb *p, uint32_t field, const char *s)
+{
+    pb_bytes(p, field, s, strlen(s));
+}
+
+/* A nested message: its length is known only when it is written. */
+static void pb_msg(struct pb *p, uint32_t field, const struct pb *sub)
+{
+    pb_key(p, field, 2);
+    pb_varint(p, sub->n);
+    pb_raw(p, sub->b, sub->n);
+}
+
+/* ---- a small protocol buffer reader ---- */
+
+struct pbr {
+    const uint8_t *b;
+    size_t n;
+    size_t o;
+    uint64_t val;       /* the value of a varint field */
+    const uint8_t *data; /* the bytes of a length delimited field */
+    size_t len;
+};
+
+/* The next field: 1 when there is one, 0 when the message ends, -1 when it is
+ * malformed. The value is in r->val for a varint field, and in r->data and
+ * r->len for a length delimited one. */
+static int pbr_next(struct pbr *r, uint32_t *field, uint32_t *wire)
+{
+    uint64_t key = 0;
+    unsigned shift = 0;
+    r->val = 0;
+    r->data = NULL;
+    r->len = 0;
+    if (r->o >= r->n) {
+        return 0;
+    }
+    /* the key */
+    while (r->o < r->n) {
+        uint8_t b = r->b[r->o];
+        uint64_t byte = b;
+        r->o++;
+        key |= (byte & 0x7fu) << shift;
+        shift += 7;
+        if (!(b & 0x80u)) {
+            break;
+        }
+        if (shift > 63) {
+            return -1;
+        }
+    }
+    *field = (uint32_t)(key >> 3);
+    *wire = (uint32_t)(key & 7u);
+    switch (*wire) {
+    case 0: /* varint */
+    {
+        uint64_t v = 0;
+        shift = 0;
+        while (r->o < r->n) {
+            uint8_t b = r->b[r->o];
+            uint64_t byte = b;
+            r->o++;
+            v |= (byte & 0x7fu) << shift;
+            shift += 7;
+            if ((b & 0x80u) == 0) {
+                break;
+            }
+            if (shift > 63) {
+                return -1;
+            }
+        }
+        r->val = v;
+        return 1;
+    }
+    case 2: /* length delimited */
+    {
+        uint64_t len = 0;
+        shift = 0;
+        while (r->o < r->n) {
+            uint8_t b = r->b[r->o];
+            uint64_t byte = b;
+            r->o++;
+            len |= (byte & 0x7fu) << shift;
+            shift += 7;
+            if (!(b & 0x80u)) {
+                break;
+            }
+            if (shift > 63) {
+                return -1;
+            }
+        }
+        if ((r->o + len) > r->n) {
+            return -1;
+        }
+        r->data = r->b + r->o;
+        r->len = (size_t)len;
+        r->o += len;
+        return 1;
+    }
+    case 5: /* 32 bit */
+        if ((r->o + 4) > r->n) {
+            return -1;
+        }
+        r->data = r->b + r->o;
+        r->len = 4;
+        r->o += 4;
+        return 1;
+    case 1: /* 64 bit */
+        if ((r->o + 8) > r->n) {
+            return -1;
+        }
+        r->data = r->b + r->o;
+        r->len = 8;
+        r->o += 8;
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+/* ---- the protocol ---- */
+
+enum { WPP_STATE_IDLE, WPP_STATE_VERSION_SENT, WPP_STATE_SETUP_SENT, WPP_STATE_READY };
+
+struct aa_wpp {
+    struct aa_wpp_cfg cfg;
+    int state;
+    uint8_t rx[1024]; /* the bytes of a frame that did not fit in one read */
+    size_t rx_n;
+};
+
+struct aa_wpp *aa_wpp_create(const struct aa_wpp_cfg *cfg)
+{
+    struct aa_wpp *w;
+    if (!cfg) {
+        return 0;
+    }
+    w = calloc(1, sizeof(*w));
+    if (!w) {
+        return 0;
+    }
+    w->cfg = *cfg;
+    w->state = WPP_STATE_IDLE;
+    return w;
+}
+
+void aa_wpp_destroy(struct aa_wpp *w)
+{
+    free(w);
+}
+
+int aa_wpp_is_ready(const struct aa_wpp *w)
+{
+    return (w != NULL) && (w->state == WPP_STATE_READY);
+}
+
+/* Sends one frame: the length, the type and the payload. */
+static int wpp_send(struct aa_wpp *w, uint16_t type, const struct pb *msg)
+{
+    uint8_t hdr[4];
+    int rc;
+    if (!w->cfg.send) {
+        return -1;
+    }
+    hdr[0] = (uint8_t)(msg->n >> 8);
+    hdr[1] = (uint8_t)msg->n;
+    hdr[2] = (uint8_t)(type >> 8);
+    hdr[3] = (uint8_t)type;
+    rc = w->cfg.send(w->cfg.user, hdr, sizeof hdr);
+    if (rc == (int)sizeof hdr && msg->n) {
+        rc = w->cfg.send(w->cfg.user, msg->b, msg->n);
+    }
+    if (rc < 0) {
+        LOGE(TAG, "cannot send the message of type %u", type);
+        return -1;
+    }
+    return 0;
+}
+
+/* The version request: what the head unit speaks and on which channels. */
+static int wpp_send_version_request(struct aa_wpp *w)
+{
+    struct pb msg;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    pb_int32(&msg, 1, 1); /* major version */
+    pb_int32(&msg, 2, 0); /* minor version */
+    if (w->cfg.channel != 0) {
+        pb_int32(&msg, 4, w->cfg.channel); /* supported channels */
+    }
+    rc = wpp_send(w, WPP_WIFI_VERSION_REQUEST, &msg);
+    pb_free(&msg);
+    return rc;
+}
+
+/* The setup information: the access point and the endpoint. */
+static int wpp_send_setup_info(struct aa_wpp *w)
+{
+    struct pb msg, ap, ep;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    memset(&ap, 0, sizeof ap);
+    memset(&ep, 0, sizeof ep);
+
+    pb_int32(&msg, 1, 1); /* major version */
+    pb_int32(&msg, 2, 0); /* minor version */
+
+    if (w->cfg.ip_address != NULL) {
+        pb_string(&ep, 1, w->cfg.ip_address);
+    }
+    pb_int32(&ep, 2, w->cfg.port ? w->cfg.port : WPP_PROJECTION_PORT);
+
+    if (w->cfg.ssid != NULL) {
+        pb_string(&ap, 1, w->cfg.ssid);
+    }
+    if (w->cfg.bssid != NULL) {
+        pb_string(&ap, 2, w->cfg.bssid);
+    }
+    if (w->cfg.passphrase != NULL) {
+        pb_string(&ap, 3, w->cfg.passphrase);
+    }
+    pb_int32(&ap, 4, WPP_SECURITY_WPA2_PERSONAL);
+    if (w->cfg.channel != 0) {
+        pb_int32(&ap, 6, w->cfg.channel);
+    }
+
+    pb_msg(&msg, 4, &ep);  /* the projection endpoint */
+    pb_msg(&msg, 5, &ap);  /* the access point */
+    rc = wpp_send(w, WPP_WIFI_SETUP_INFO, &msg);
+    pb_free(&msg);
+    pb_free(&ap);
+    pb_free(&ep);
+    return rc;
+}
+
+/* The start request: the same endpoint, for the older phone versions. */
+static int wpp_send_start_request(struct aa_wpp *w)
+{
+    struct pb msg;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    if (w->cfg.ip_address != NULL) {
+        pb_string(&msg, 1, w->cfg.ip_address);
+    }
+    pb_uint32(&msg, 2, w->cfg.port ? w->cfg.port : WPP_PROJECTION_PORT);
+    rc = wpp_send(w, WPP_WIFI_START_REQUEST, &msg);
+    pb_free(&msg);
+    return rc;
+}
+
+/* The answer to a ping: the same timestamp, in milliseconds. */
+static int wpp_send_ping_response(struct aa_wpp *w, uint64_t timestamp)
+{
+    struct pb msg;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    pb_int32(&msg, 1, (int32_t)timestamp);
+    rc = wpp_send(w, WPP_WIFI_PING_RESPONSE, &msg);
+    pb_free(&msg);
+    return rc;
+}
+
+/* What the phone said. */
+static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *payload, size_t len)
+{
+    struct pbr r;
+    uint32_t field, wire;
+    unsigned major = 0, minor = 0;
+
+    r.b = payload;
+    r.n = len;
+    r.o = 0;
+    while (pbr_next(&r, &field, &wire) == 1) {
+        switch (type) {
+        case WPP_WIFI_VERSION_RESPONSE:
+            if (field == 1) {
+                major = (unsigned)r.val;
+            }
+            else if (field == 2) {
+                minor = (unsigned)r.val;
+            } else if (field == 3) {
+                LOGI(TAG, "the phone serial is %.*s", (int)r.len, (const char *)r.data);
+            } else if (field == 4) {
+                LOGI(TAG, "the phone version status is %u", (unsigned)r.val);
+            } else {
+                /* a field the head unit does not know: ignore it */
+            }
+            break;
+        case WPP_WIFI_START_RESPONSE:
+            if (field == 3) {
+                LOGI(TAG, "the phone answered the start request: status %u", (unsigned)r.val);
+            }
+            break;
+        case WPP_WIFI_PING_REQUEST:
+            if (field == 1) {
+                LOGD(TAG, "a ping from the phone");
+                if (wpp_send_ping_response(w, r.val) != 0) {
+                    LOGW(TAG, "the ping could not be answered");
+                }
+            }
+            break;
+        case WPP_WIFI_CONNECTION_REJECTION:
+            if (field == 1) {
+                LOGW(TAG, "the phone refused the connection: reason %u", (unsigned)r.val);
+            }
+            if (w->cfg.on_rejected != NULL) {
+                w->cfg.on_rejected(w->cfg.user, (field == 1) ? (int)r.val : 0);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (type == WPP_WIFI_VERSION_RESPONSE) {
+        LOGI(TAG, "the phone speaks WPP version %u.%u", major, minor);
+    } else {
+        /* only the version response is reported */
+    }
+
+    /* What to answer next. */
+    if ((type == WPP_WIFI_VERSION_RESPONSE) && (w->state == WPP_STATE_VERSION_SENT)) {
+        LOGI(TAG, "the phone answered the version request: sending the setup information");
+        w->state = WPP_STATE_SETUP_SENT;
+        if (wpp_send_setup_info(w) != 0) {
+            return;
+        }
+        if (wpp_send_start_request(w) != 0) {
+            return;
+        }
+    } else if ((type == WPP_WIFI_START_RESPONSE) && (w->state != WPP_STATE_READY)) {
+        LOGI(TAG, "the phone is ready");
+        w->state = WPP_STATE_READY;
+        if (w->cfg.on_ready != NULL) {
+            w->cfg.on_ready(w->cfg.user);
+        }
+    } else {
+        /* nothing else to answer */
+    }
+}
+
+int aa_wpp_start(struct aa_wpp *w)
+{
+    if ((w == NULL) || (w->state != WPP_STATE_IDLE)) {
+        return -1;
+    }
+    LOGI(TAG, "the phone is on the Bluetooth link: asking its version");
+    if (wpp_send_version_request(w) != 0) {
+        return -1;
+    }
+    w->state = WPP_STATE_VERSION_SENT;
+    return 0;
+}
+
+int aa_wpp_feed(struct aa_wpp *w, const uint8_t *b, size_t n)
+{
+    size_t o = 0;
+    if (!w) {
+        return -1;
+    }
+    /* Whatever is left of the last frame first. */
+    if (w->rx_n != 0) {
+        size_t take = sizeof w->rx - w->rx_n;
+        if (take > n) {
+            take = n;
+        }
+        memcpy(w->rx + w->rx_n, b, take);
+        w->rx_n += take;
+        o = take;
+        if (w->rx_n < 4) {
+            return (int)o;
+        }
+        /* a whole frame? */
+        {
+            size_t flen = ((size_t)w->rx[0] << 8) | w->rx[1];
+            if (w->rx_n < (4 + flen)) {
+                return (int)o;
+            }
+            wpp_on_message(w, (uint16_t)(((size_t)w->rx[2] << 8) | w->rx[3]), w->rx + 4, flen);
+            memmove(w->rx, w->rx + 4 + flen, w->rx_n - 4 - flen);
+            w->rx_n -= 4 + flen;
+        }
+    }
+    while ((o + 4) <= n) {
+        size_t flen = ((size_t)b[o] << 8) | b[o + 1];
+        uint16_t type = (uint16_t)(((size_t)b[o + 2] << 8) | b[o + 3]);
+        if (flen > sizeof w->rx) {
+            LOGE(TAG, "the phone sent a frame of %u bytes: too long", (unsigned)flen);
+            return -1;
+        }
+        if ((o + 4 + flen) > n) {
+            break; /* the rest comes with the next read */
+        }
+        wpp_on_message(w, type, b + o + 4, flen);
+        o += 4 + flen;
+    }
+    /* The rest is a frame that is not complete yet. */
+    if (o < n) {
+        size_t left = n - o;
+        if (left > sizeof w->rx) {
+            LOGE(TAG, "the phone sent more than one frame's worth of bytes");
+            return -1;
+        }
+        memcpy(w->rx, b + o, left);
+        w->rx_n = left;
+    }
+    return (int)n;
+}

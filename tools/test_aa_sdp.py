@@ -147,13 +147,17 @@ def main():
         (td / "main.c").write_text(code, encoding="utf-8")
         exe = td / "t"
         r = subprocess.run(
-            ["gcc", "-std=gnu99", "-Wall", "-o", str(exe), str(td / "main.c"),
+            ["gcc", "-std=gnu99", "-Wall", "-Wextra", "-g", "-O1",
+             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-fno-sanitize-recover=all",
+             "-o", str(exe), str(td / "main.c"),
              str(src / "bt" / "bt_sdp.c"), "-I", str(src / "bt")],
             capture_output=True, text=True)
         if r.returncode:
             print(r.stderr)
             return 1
-        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True,
+                           env={"ASAN_OPTIONS": "detect_leaks=1", "PATH": "/usr/bin:/bin"})
         sys_out = r.stdout + r.stderr
         print(sys_out.strip())
         return r.returncode

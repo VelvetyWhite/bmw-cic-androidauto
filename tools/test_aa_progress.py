@@ -9,6 +9,7 @@ xml = ET.parse(plugin / "AAPlugin.xml")
 controls = xml.findall(".//radiobutton")
 assert [(c.get("action"), c.get("model"), c.get("textModel")) for c in controls] == [
     ("189", "246", "243"), ("204", "247", "244"), ("191", "248", "245"),
+    ("212", "254", "242"),
     ("197", "232", "250"), ("198", "233", "251"), ("199", "234", "252"), ("200", "235", "253")]
 for i in range(4):     # the choice first, then back to the main page
     steps = list(xml.find(f".//combinedAction[@id='{197 + i}']/actions"))

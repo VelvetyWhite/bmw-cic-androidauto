@@ -1,0 +1,422 @@
+/* The POSIX interfaces of the shared memory, the clock and the threads. On the
+ * car the build defines _QNX_SOURCE, which exposes them; on a host the strict
+ * -std=c99 does not, and the functions would be used without a declaration. */
+#if !defined(__QNX__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+/*
+ * aawireless: the helper that owns the wireless side of Android Auto.
+ *
+ * The plugin (AAPlugin) starts this program and then runs the Android Auto
+ * session in its own process. The two talk through shared memory, because the
+ * session and the radio cannot live in the same binary: the session is under
+ * the license of the plugin, the radio is under the license of the stack it
+ * comes from.
+ *
+ * What this program does, in order:
+ *
+ *   1. It opens the shared link and says it is starting.
+ *   2. It opens the dongle (the RTL8821CU) and brings up the 5 GHz access
+ *      point, the address service and the Bluetooth stack.
+ *   3. It says the radio is up. The phone finds the car over Bluetooth, opens
+ *      the RFCOMM channel and gets the credentials of the access point and the
+ *      address of the projection endpoint (aa_wpp.c).
+ *   4. The phone joins the access point and opens the TCP connection. This
+ *      program takes it and says the phone is on the line.
+ *   5. From then on the bytes of the session travel through the shared link.
+ *
+ * The program ends when the phone is gone.
+ */
+#include "aa_wlan_link.h"
+#include "aa_wpp.h"
+#include "bt_stack.h"
+#include "usb_rtl8821cu_qnx.h"
+#include "wl_log.h"
+#include "wl_sock.h"
+#include "wl_wireless.h"
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define TAG "aawl"
+
+/* Where the dongle's firmware and the state (the passphrase, the paired
+ * phones) live. Same directory as the rest of the plugin. */
+#define FW_DIR "/mnt/hbdebug/aap/fw"
+#define STATE_DIR "/mnt/hbdebug/aap/state"
+
+/* The name of the access point. The phone is told it in the setup message. */
+#define AP_SSID "BMW CIC"
+
+/* How long to wait for the dongle, in milliseconds. */
+#define DONGLE_WAIT_MS 15000
+
+static aa_wlan_hdr *g_link;
+static int g_link_fd = -1;
+static struct wl_wireless *g_wl;
+static struct aa_wpp *g_wpp;
+static struct wl_stream *g_stream;
+static int g_sock = -1;
+static volatile int g_stop;
+
+static int64_t wl_now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return ((int64_t)t.tv_sec * 1000) + (t.tv_nsec / 1000000);
+}
+
+static void wl_nap_ms(int ms)
+{
+    struct timespec t;
+    t.tv_sec = ms / 1000;
+    {
+        long rest = (long)ms % 1000;
+        t.tv_nsec = rest * 1000000L;
+    }
+    nanosleep(&t, 0);
+}
+
+/* ---- the shared link ---- */
+
+static int link_open(void)
+{
+    int fd;
+    void *p;
+    aa_wlan_hdr *h;
+    fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR | O_CREAT, AA_WLAN_LINK_MODE);
+    if (fd < 0) {
+        LOGE(TAG, "cannot open the link %s", AA_WLAN_LINK_NAME);
+        return -1;
+    }
+    if (ftruncate(fd, AA_WLAN_BYTES) < 0) {
+        LOGE(TAG, "cannot size the link");
+        close(fd);
+        return -1;
+    }
+    p = mmap(0, AA_WLAN_BYTES, (PROT_READ | PROT_WRITE), MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        LOGE(TAG, "cannot map the link");
+        close(fd);
+        return -1;
+    }
+    h = (aa_wlan_hdr *)p;
+    if (h->magic != AA_WLAN_LINK_MAGIC) {
+        memset(h, 0, sizeof *h);
+        h->magic = AA_WLAN_LINK_MAGIC;
+        h->size = AA_WLAN_BYTES;
+    } else {
+        /* A run before this one left bytes in the rings. */
+        h->rx.wpos = 0;
+        h->rx.rpos = 0;
+        h->tx.wpos = 0;
+        h->tx.rpos = 0;
+        h->rx.bytes = 0;
+        h->tx.bytes = 0;
+    }
+    h->fail[0] = 0;
+    g_link = h;
+    g_link_fd = fd;
+    return 0;
+}
+
+static void link_state(uint32_t state)
+{
+    if (g_link != NULL) {
+        g_link->state = state;
+    }
+}
+
+/* ---- the Bluetooth side: the wireless projection protocol ---- */
+
+static int wl_wpp_send(void *user, const uint8_t *b, size_t n)
+{
+    struct wl_stream *s = user;
+    if (!s) {
+        return -1;
+    }
+    return (s->write(s, b, n) == 0) ? (int)n : -1;
+}
+
+static void wpp_ready(void *user)
+{
+    (void)user;
+    LOGI(TAG, "the phone has the access point and the address: waiting for the TCP connection");
+}
+
+static void wpp_rejected(void *user, int reason)
+{
+    (void)user;
+    LOGW(TAG, "the phone refused the projection: reason %d", reason);
+}
+
+/* Reads the RFCOMM channel and feeds the protocol. */
+static void *rfcomm_reader(void *arg)
+{
+    struct wl_stream *s = arg;
+    uint8_t buf[512];
+    for (;;) {
+        int n = s->read(s, buf, sizeof buf, 500);
+        if ((g_stop != 0) || (n < 0)) {
+            break;
+        }
+        if ((n > 0) && (g_wpp != NULL)) {
+            if (aa_wpp_feed(g_wpp, buf, (size_t)n) < 0) {
+                LOGW(TAG, "the phone sent something the protocol does not understand");
+            }
+        }
+    }
+    LOGI(TAG, "the Bluetooth link with the phone is gone");
+    link_state(AA_WLAN_PHONE_OUT);
+    return 0;
+}
+
+static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac)
+{
+    (void)user;
+    struct aa_wpp_cfg cfg;
+    pthread_t reader;
+    char bssid[18];
+    const uint8_t *raw;
+
+    (void)user;
+    LOGI(TAG, "the phone opened the Bluetooth channel");
+    g_stream = stream;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.ssid = wl_wireless_ssid(g_wl);
+    raw = wl_wireless_bssid(g_wl);
+    if (raw != NULL) {
+        snprintf(bssid, sizeof bssid, "%02x:%02x:%02x:%02x:%02x:%02x", raw[0], raw[1], raw[2],
+                 raw[3], raw[4], raw[5]);
+        cfg.bssid = bssid;
+    }
+    cfg.passphrase = wl_wireless_passphrase(g_wl);
+    cfg.channel = (uint8_t)wl_wireless_channel(g_wl);
+    cfg.ip_address = wl_wireless_ipv4(g_wl);
+    cfg.port = WPP_PROJECTION_PORT;
+    cfg.send = wl_wpp_send;
+    cfg.user = stream;
+    cfg.on_ready = wpp_ready;
+    cfg.on_rejected = wpp_rejected;
+
+    g_wpp = aa_wpp_create(&cfg);
+    if (!g_wpp) {
+        LOGE(TAG, "no room for the protocol state");
+        return;
+    }
+    if (aa_wpp_start(g_wpp) != 0) {
+        LOGE(TAG, "cannot ask the phone for its version");
+        return;
+    }
+    if (pthread_create(&reader, NULL, rfcomm_reader, stream) == 0) {
+        pthread_detach(reader);
+    }
+}
+
+/* ---- the TCP side ---- */
+
+/* The phone to the session. */
+static void *sock_to_session(void *arg)
+{
+    uint8_t buf[8192];
+    (void)arg;
+    for (;;) {
+        int n = wl_sock_recv(g_sock, buf, sizeof buf, 500);
+        uint32_t off = 0;
+        if (n == WL_SOCK_CLOSED) {
+            break;
+        }
+        if (n <= 0) {
+            continue;
+        }
+        while (off < (uint32_t)n) {
+            uint32_t room, chunk, want;
+            want = (uint32_t)n - (uint32_t)off;
+            room = aa_wlan_room(&g_link->rx);
+            while (room == 0) {
+                if (g_stop != 0) {
+                    return 0;
+                }
+                wl_nap_ms(2);
+                room = aa_wlan_room(&g_link->rx);
+            }
+            chunk = (room < want) ? room : want;
+            aa_wlan_ring_write(&g_link->rx, aa_wlan_rx_data(g_link), buf + off, chunk);
+            off += chunk;
+        }
+    }
+    LOGI(TAG, "the phone closed the projection connection");
+    link_state(AA_WLAN_PHONE_OUT);
+    return 0;
+}
+
+/* The session to the phone. */
+static void *session_to_sock(void *arg)
+{
+    uint8_t buf[8192];
+    (void)arg;
+    for (;;) {
+        uint32_t pending = aa_wlan_pending(&g_link->tx);
+        uint32_t n;
+        if (g_stop != 0) {
+            break;
+        }
+        if (pending == 0) {
+            wl_nap_ms(2);
+            continue;
+        }
+        n = pending < sizeof buf ? pending : (uint32_t)sizeof buf;
+        {
+            uint32_t got = aa_wlan_ring_read(&g_link->tx, aa_wlan_tx_data(g_link), buf, n);
+            if (got == 0) {
+                continue;
+            }
+            n = got;
+        }
+        if (wl_sock_send_all(g_sock, buf, n) < 0) {
+            break;
+        }
+    }
+    return 0;
+}
+
+/* ---- the main ---- */
+
+/* The log goes to a file when the plugin names one, the way cicaalive does. */
+static FILE *g_logf;
+
+static void log_to_file(const char *line)
+{
+    if (g_logf != NULL) {
+        /* A log that cannot be written must not take the program down, but the
+         * failure is worth knowing: the disk may be full. */
+        if ((fputs(line, g_logf) == EOF) || (fputc('\n', g_logf) == EOF) || (fflush(g_logf) != 0)) {
+            fclose(g_logf);
+            g_logf = NULL;
+        }
+    }
+}
+
+int main(int argc, char **argv)
+{
+    struct rtl_usb *wlan = NULL;
+    struct bt_hci_usb *bt = NULL;
+    struct wl_rtl_qnx *qnx;
+    struct wl_wireless_cfg cfg;
+    pthread_t t1, t2;
+    int64_t deadline;
+    int bound_port = 0;
+    int listen_fd = -1;
+
+    wl_log_threshold = WL_LOG_INFO;
+
+    /* argv[1]: the log file. The plugin gives it when logging is on. */
+    if ((argc > 1) && (argv[1] != NULL) && (argv[1][0] != '\0')) {
+        g_logf = fopen(argv[1], "a");
+        if (g_logf != NULL) {
+            wl_log_sink = log_to_file;
+        }
+        else {
+            LOGW(TAG, "cannot open the log file %s", argv[1]);
+        }
+    }
+
+    if (link_open() != 0) {
+        return 1;
+    }
+    link_state(AA_WLAN_STARTING);
+    LOGI(TAG, "the wireless helper starts");
+
+    /* The dongle. */
+    deadline = wl_now_ms() + DONGLE_WAIT_MS;
+    qnx = wl_rtl_qnx_open(deadline, 0, &wlan, &bt);
+    if (!qnx) {
+        LOGE(TAG, "no Wi-Fi dongle");
+        snprintf(g_link->fail, sizeof g_link->fail, "no Wi-Fi dongle");
+        link_state(AA_WLAN_FAILED);
+        return 2;
+    }
+
+    /* The access point, the address service and the Bluetooth stack. */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.name = AP_SSID;
+    cfg.fw_dir = FW_DIR;
+    cfg.state_dir = STATE_DIR;
+    cfg.on_rfcomm_ready = on_rfcomm_ready;
+    cfg.on_rfcomm_closed = NULL;
+    g_wl = wl_wireless_start(wlan, bt, &cfg);
+    if (!g_wl) {
+        const char *step = wl_wireless_failed_step();
+        LOGE(TAG, "the radio did not come up: %s", step ? step : "unknown");
+        snprintf(g_link->fail, sizeof g_link->fail, "%s", step ? step : "wireless");
+        link_state(AA_WLAN_FAILED);
+        wl_rtl_qnx_close(qnx);
+        return 3;
+    }
+    LOGI(TAG, "the access point is up: %s, channel %d", wl_wireless_ssid(g_wl),
+         wl_wireless_channel(g_wl));
+    link_state(AA_WLAN_RADIO_UP);
+
+    /* The projection endpoint. The phone connects here after it joined the
+     * access point. */
+    listen_fd = wl_sock_tcp_listen(0, WPP_PROJECTION_PORT, &bound_port);
+    if (listen_fd < 0) {
+        LOGE(TAG, "cannot listen on the port %d", WPP_PROJECTION_PORT);
+        snprintf(g_link->fail, sizeof g_link->fail, "cannot listen on the port");
+        link_state(AA_WLAN_FAILED);
+        wl_wireless_stop(g_wl);
+        wl_rtl_qnx_close(qnx);
+        return 4;
+    }
+    LOGI(TAG, "waiting for the phone on the port %d", bound_port);
+
+    for (;;) {
+        struct wl_addr peer;
+        int fd = wl_sock_accept(listen_fd, 1000, &peer);
+        if (fd == WL_SOCK_ACCEPT_TIMEOUT) {
+            continue;
+        }
+        if (fd < 0) {
+            break;
+        }
+        g_sock = fd;
+        LOGI(TAG, "the phone is on the line");
+        link_state(AA_WLAN_PHONE_IN);
+        g_link->peer_ip = 0;
+        if (pthread_create(&t1, NULL, sock_to_session, 0) == 0) {
+            pthread_detach(t1);
+        }
+        if (pthread_create(&t2, NULL, session_to_sock, 0) == 0) {
+            pthread_detach(t2);
+        }
+        break;
+    }
+
+    /* Wait for the phone to go. */
+    while (g_link->state == AA_WLAN_PHONE_IN) {
+        wl_nap_ms(200);
+    }
+
+    g_stop = 1;
+    if (g_sock >= 0) {
+        wl_sock_shutdown(g_sock);
+        wl_sock_close(g_sock);
+    }
+    if (g_wpp != NULL) {
+        aa_wpp_destroy(g_wpp);
+    }
+    wl_wireless_stop(g_wl);
+    wl_rtl_qnx_close(qnx);
+    LOGI(TAG, "the wireless helper ends");
+    return 0;
+}

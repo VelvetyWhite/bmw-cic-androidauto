@@ -27,6 +27,7 @@
 #include "aap_app.h"
 #include <stdio.h>
 #include <unistd.h>
+#include <signal.h>
 #include "aap_paths.h"
 #include "l1/aa_l1.h"
 
@@ -2228,12 +2229,14 @@ static void status_line(bmw::PluginApp* app) {
     char label[96]; unsigned n = put_str(label, 0, tr("Day/Night"));
     n = put_str(label, n, ": "); n = put_str(label, n, tr(kNight[night])); label[n] = 0;
     ui(app, MODEL_NIGHT_TEXT, label);
+    ui(app, MODEL_WLAN_TEXT, "Wi-Fi");
     {   /* Disconnect only while AA is connected. RHMI component property 3 = visible. */
         UiGuard g;
         app->updateModel(MODEL_AUDIO_ON, g_dra_mode != 0);
         app->updateModel(MODEL_LOGS_ON, g_logs != 0);
         app->updateModel(MODEL_AUTO_ON, file_exists(AAP_AUTO_ON) != 0);
         for (int i = 0; i < 4; ++i) app->updateModel(MODEL_NIGHT_ON + i, i == night);
+        app->updateModel(MODEL_WLAN_ON, file_exists(AAP_WLAN) != 0);
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
     }
@@ -2290,6 +2293,53 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
     status_line(static_cast<bmw::PluginApp*>(obj));
     return true;
 }
+/* The wireless helper: it owns the dongle, the access point and the Bluetooth link
+ * with the phone. It runs beside the session; the flag file tells the session which
+ * transport to use. The helper writes its own log, like cicaalive does. */
+static pid_t g_wlan_pid = 0;
+
+static void wlan_stop(void) {
+    if (g_wlan_pid > 0) {
+        kill(g_wlan_pid, SIGTERM);
+        /* The helper is our child: take it back, so it does not stay behind as a
+         * zombie. The wait is short and bounded: the helper dies on the signal,
+         * and a helper that does not is left to die with the car. */
+        for (int i = 0; i < 50; i++) {
+            int st = 0;
+            int r = waitpid(g_wlan_pid, &st, WNOHANG);
+            if (r == g_wlan_pid || r < 0) break;
+            usleep(20000);   /* at most a second */
+        }
+        g_wlan_pid = 0;
+    }
+    unlink(AAP_WLAN);
+}
+
+static int wlan_start(void) {
+    if (g_wlan_pid > 0) return 0;
+    if (!file_exists(AAP_WLAN_BIN)) return -1;
+    g_wlan_pid = spawnl(P_NOWAIT, AAP_WLAN_BIN, AAP_WLAN_BIN, "run",
+                        g_logs ? AAP_LOGDIR "/aawireless.log" : "", (char*)0);
+    if (g_wlan_pid <= 0) { g_wlan_pid = 0; return -1; }
+    return 0;
+}
+
+/* Wi-Fi on/off: the phone talks to the car over the air instead of the cable. */
+static bool onWlan(void* obj, const bmw::Parcel&) {
+    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
+    if (file_exists(AAP_WLAN)) {
+        wlan_stop();
+    } else {
+        if (wlan_start()) { show_step(app, "Wi-Fi: the helper is not there"); return true; }
+        {   /* The flag tells the session to take the wireless link. */
+            int f = open(AAP_WLAN, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (f >= 0) close(f);
+        }
+    }
+    status_line(app);
+    return true;
+}
+
 /* Logs at most ~4 MB each (as the CarPlay port): at plugin start a bigger one becomes <name>.old,
  * replacing the previous .old. One cicaalive session wrote 3.8 MB. */
 static void logs_cap() {
@@ -3106,6 +3156,9 @@ static void hmi_start(bmw::PluginApp* app) {
 static bool hmi_stop(void* app) {
     g_poll_quit = 1;
     g_aux_stop = 1;
+    /* The wireless helper holds the dongle: it must go with the plugin, or the
+     * next instance of the plugin finds the dongle busy. */
+    wlan_stop();
     if (g_aux_tid_ok) { pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }
     if (!poll_join()) return false;
     keys_restore();
@@ -3128,6 +3181,7 @@ static bool hmi_action(unsigned id, void* app, const bmw::Parcel& p) {
     case ACTION_AUTO: return onAuto(app, p);
     case ACTION_NIGHT_FIRST: case ACTION_NIGHT_FIRST + 1: case ACTION_NIGHT_FIRST + 2: case ACTION_NIGHT_FIRST + 3:
         return onNight(app, p, (int)id - ACTION_NIGHT_FIRST);
+    case ACTION_WLAN: return onWlan(app, p);
     default: return false;
     }
 }

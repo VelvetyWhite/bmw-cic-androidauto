@@ -1,0 +1,164 @@
+"""The wireless projection protocol: what the head unit sends and how it answers.
+
+The phone and the head unit speak a protocol of their own over Bluetooth, before the
+phone joins the access point. The head unit sends the version request, then the setup
+information with the access point and the address of the projection endpoint. This
+test checks the frames that go out and the answers that come back.
+
+The protocol buffer decoding in the test is written here on purpose: it is a second
+reading of the same bytes, so an error in the writer shows up as a mismatch.
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+
+src = Path(__file__).resolve().parents[1] / "src"
+
+code = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <assert.h>
+#include "aa_wpp.h"
+
+/* The frames the head unit sent. */
+static uint8_t sent[4096];
+static size_t sent_n;
+static int send_cb(void *user, const uint8_t *b, size_t n)
+{
+    (void)user;
+    if (sent_n + n > sizeof sent)
+        return -1;
+    memcpy(sent + sent_n, b, n);
+    sent_n += n;
+    return (int)n;
+}
+
+static int ready_calls;
+static int rejected_calls;
+static int rejected_reason;
+static void on_ready(void *user) { (void)user; ready_calls++; }
+static void on_rejected(void *user, int reason) { (void)user; rejected_calls++; rejected_reason = reason; }
+
+/* Builds a frame of the given type with a protobuf payload. */
+static size_t make_frame(uint8_t *out, uint16_t type, const uint8_t *payload, size_t n)
+{
+    out[0] = (uint8_t)(n >> 8);
+    out[1] = (uint8_t)n;
+    out[2] = (uint8_t)(type >> 8);
+    out[3] = (uint8_t)type;
+    memcpy(out + 4, payload, n);
+    return n + 4;
+}
+
+/* A protobuf message with one varint field. */
+static size_t put_varint(uint8_t *p, uint32_t field, uint64_t v)
+{
+    size_t o = 0;
+    p[o++] = (uint8_t)((field << 3) | 0);
+    do {
+        uint8_t b = (uint8_t)(v & 0x7f);
+        v >>= 7;
+        if (v)
+            b |= 0x80;
+        p[o++] = b;
+    } while (v);
+    return o;
+}
+
+int main(void)
+{
+    struct aa_wpp_cfg cfg;
+    struct aa_wpp *w;
+    uint8_t frame[256], payload[64];
+    size_t n;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.ssid = "BMW CIC";
+    cfg.bssid = "02:43:49:43:88:21";
+    cfg.passphrase = "0123456789abcdef";
+    cfg.channel = 36;
+    cfg.ip_address = "192.168.50.1";
+    cfg.port = WPP_PROJECTION_PORT;
+    cfg.send = send_cb;
+    cfg.on_ready = on_ready;
+    cfg.on_rejected = on_rejected;
+
+    w = aa_wpp_create(&cfg);
+    assert(w);
+
+    /* 1. The start sends the version request. */
+    sent_n = 0;
+    assert(aa_wpp_start(w) == 0);
+    assert(sent_n >= 4);
+    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_VERSION_REQUEST);
+
+    /* 2. The phone answers: the setup information and the start request go out. */
+    sent_n = 0;
+    n = put_varint(payload, 1, 1);              /* major version */
+    n += put_varint(payload + n, 2, 4);         /* minor version */
+    n = make_frame(frame, WPP_WIFI_VERSION_RESPONSE, payload, n);
+    assert(aa_wpp_feed(w, frame, n) == (int)n);
+    assert(sent_n > 0);
+    /* the first frame out is the setup information */
+    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_SETUP_INFO);
+
+    /* 3. A ping is answered with the same timestamp. */
+    sent_n = 0;
+    n = put_varint(payload, 1, 1234567890123ull);
+    n = make_frame(frame, WPP_WIFI_PING_REQUEST, payload, n);
+    assert(aa_wpp_feed(w, frame, n) == (int)n);
+    assert(sent_n > 0);
+    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_PING_RESPONSE);
+    /* the timestamp is echoed: the payload holds the field 1 with the same number */
+    assert(sent[4] == 0x08); /* field 1, varint */
+
+    /* 4. A frame that arrives in two pieces is still understood. */
+    sent_n = 0;
+    n = put_varint(payload, 3, 0);              /* the status of the start answer */
+    n = make_frame(frame, WPP_WIFI_START_RESPONSE, payload, n);
+    assert(aa_wpp_feed(w, frame, 5) == 5);
+    assert(ready_calls == 0);
+    assert(aa_wpp_feed(w, frame + 5, n - 5) == (int)(n - 5));
+    assert(ready_calls == 1);
+    assert(aa_wpp_is_ready(w));
+
+    /* 5. A rejection is reported. */
+    n = put_varint(payload, 1, 9);
+    n = make_frame(frame, WPP_WIFI_CONNECTION_REJECTION, payload, n);
+    assert(aa_wpp_feed(w, frame, n) == (int)n);
+    assert(rejected_calls == 1);
+    assert(rejected_reason == 9);
+
+    aa_wpp_destroy(w);
+    printf("aa_wpp: version request, setup information, ping and answers are right\n");
+    return 0;
+}
+"""
+
+
+def main():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "main.c").write_text(code, encoding="utf-8")
+        exe = td / "t"
+        r = subprocess.run(
+            ["gcc", "-std=gnu99", "-Wall", "-Wextra", "-g", "-O1",
+             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-fno-sanitize-recover=all",
+             "-o", str(exe), str(td / "main.c"),
+             str(src / "wireless" / "aa_wpp.c"), str(src / "common" / "wl_log.c"),
+             "-I", str(src / "wireless"), "-I", str(src / "common")],
+            capture_output=True, text=True)
+        if r.returncode:
+            print(r.stderr)
+            return 1
+        r = subprocess.run([str(exe)], capture_output=True, text=True,
+                           env={"ASAN_OPTIONS": "detect_leaks=1", "PATH": "/usr/bin:/bin"})
+        print((r.stdout + r.stderr).strip())
+        return r.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

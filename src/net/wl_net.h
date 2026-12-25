@@ -34,4 +34,8 @@ void wl_net_ack_hook(struct tcp_pcb *pcb);
  * lwIP. */
 unsigned short wl_lwip_chksum(const void *dataptr, int len);
 
+/* lwIP's own checksum, the one wl_lwip_chksum calls. Declared here because
+ * lwipopts.h names it and lwIP does not put it in a header. */
+unsigned short lwip_standard_chksum(const void *dataptr, int len);
+
 #endif

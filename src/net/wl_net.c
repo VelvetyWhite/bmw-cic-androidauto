@@ -22,8 +22,8 @@
 
 #define TAG "net"
 
-/* lwIP's own checksum (inet_chksum.c, LWIP_CHKSUM_ALGORITHM in lwipopts.h). */
-unsigned short lwip_standard_chksum(const void *dataptr, int len);
+/* lwIP's own checksum (inet_chksum.c, LWIP_CHKSUM_ALGORITHM in lwipopts.h).
+ * The prototype is in wl_net.h: lwIP does not put it in a header. */
 
 /* ---------------- lwIP, once ---------------- */
 

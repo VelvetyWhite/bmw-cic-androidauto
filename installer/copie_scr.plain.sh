@@ -274,8 +274,9 @@ backups() {
   for X in xml manifest; do previous "$D" "$D/.install-prev" "AAPlugin.$X" 644 || BAD=1; done
   rmdir "$D/.install-prev" || BAD=1
  done
- for X in libcicaa.so libaahmi.so texts.bin cicaalive dspload aadsp hu.crt hu.key h264blob.bin dvd_dm642_aa.bin hd.on; do
-  case "$X" in hu.*) MODE=600;; cicaalive|dspload|aadsp) MODE=755;; *) MODE=644;; esac
+ for X in libcicaa.so libaahmi.so texts.bin cicaalive dspload aadsp aawireless hu.crt hu.key h264blob.bin dvd_dm642_aa.bin hd.on \
+         rtl8821c_config.bin rtl8821c_fw.bin rtw8821c_fw.bin; do
+  case "$X" in hu.*) MODE=600;; cicaalive|dspload|aadsp|aawireless) MODE=755;; *) MODE=644;; esac
   previous "$DIR" "$PREV" "$X" "$MODE" || BAD=1
  done
  [ "$BAD" = 0 ]
@@ -295,7 +296,7 @@ if [ -f "$PREV/pending" ]; then
  rollback || { echo ROLLBACK_FAILED; exit 88; }
  CHANGED=1
 fi
-for REQUIRED in libcicaa.so libaahmi.so cicaalive aadsp AAPlugin.so AAPlugin.xml AAPlugin.manifest cpldsp/dspload; do
+for REQUIRED in libcicaa.so libaahmi.so cicaalive aadsp aawireless AAPlugin.so AAPlugin.xml AAPlugin.manifest cpldsp/dspload; do
  [ -s "$PAY/$REQUIRED" ] || { echo "PAYLOAD_MISSING $REQUIRED"; exit 81; }
 done
 if ! hdd_room; then
@@ -323,6 +324,17 @@ prog "30 INSTALLING CICAALIVE"
 inst "$PAY/cicaalive" "$DIR/cicaalive" 755 || { flush; exit 82; }
 inst "$PAY/dspload" "$DIR/dspload" 755 || { flush; exit 82; }
 inst "$PAY/aadsp" "$DIR/aadsp" 755 || { flush; exit 82; }
+# The wireless helper (the dongle, the access point, the Bluetooth link) and the
+# firmware of the dongle. The helper is only used when the Wi-Fi button is on.
+if [ -s "$PAY/aawireless" ]; then
+ inst "$PAY/aawireless" "$DIR/aawireless" 755 || { flush; exit 82; }
+ mkd "$DIR/fw" || { flush; exit 82; }
+ for F in "$PAY"/fw/*.bin; do
+  [ -f "$F" ] || continue
+  inst "$F" "$DIR/fw/${F##*/}" 644 || { flush; exit 82; }
+ done
+ mkd "$DIR/state" || { flush; exit 82; }
+fi
 if [ -s "$USB/AAHU.CRT" ] && [ -s "$USB/AAHU.KEY" ]; then
  inst "$USB/AAHU.CRT" "$DIR/hu.crt" 600 || { flush; exit 82; }
  inst "$USB/AAHU.KEY" "$DIR/hu.key" 600 || { flush; exit 82; }
