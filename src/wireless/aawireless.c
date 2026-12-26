@@ -31,6 +31,7 @@
  * follow the first one.
  */
 #include "aa_wlan_link.h"
+#include "aap_paths.h"
 #include "aa_wpp.h"
 #include "bt_stack.h"
 #include "usb_rtl8821cu_qnx.h"
@@ -42,6 +43,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -375,14 +377,21 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
 
     /* The plugin starts the helpers the same way: argv[1] is the command,
-     * argv[2] the log file (it gives it when logging is on). */
-    if ((argc > 2) && (argv[2] != NULL) && (argv[2][0] != '\0')) {
-        g_logf = fopen(argv[2], "a");
+     * argv[2] the log file (it gives it when logging is on). Without one the
+     * helper writes beside the other logs, so that a test in a car leaves a
+     * trace even when the logging of the plugin is off. */
+    {
+        const char *logp = (argc > 2) ? argv[2] : 0;
+        if (logp == 0 || logp[0] == '\0') {
+            logp = AAP_LOGDIR "/aawireless.log";
+        }
+        mkdir(AAP_LOGDIR, 0755);
+        g_logf = fopen(logp, "a");
         if (g_logf != NULL) {
             wl_log_sink = log_to_file;
         }
         else {
-            LOGW(TAG, "cannot open the log file %s", argv[2]);
+            LOGW(TAG, "cannot open the log file %s", logp);
         }
     }
 
