@@ -103,6 +103,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert (folder/"AAPlugin.xml").read_text()=="old"
         assert not (base/"reboots").exists()
     assert (usb/"AALOGS/1/plugin.log").read_text()=="first"
+
     # Simulate power loss after replacing the library but before committing.
     prev=hdd/".install-prev"
     (prev/"pending").touch()
@@ -182,3 +183,20 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (base/"reboots").read_text().splitlines()==["reboot"]*5
     (base/"release").touch(); time.sleep(1)
 print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install, full disk, hanging log copy")
+
+    # A stick that asks for the logs only: the logs are copied, nothing is
+    # installed, the flash is not touched and the car does not reboot.
+    (usb/"AAPLOGS").write_text("")
+    (hdd/"logs/aawireless.log").write_text("radio")
+    before = (flash/"AAPlugin.so").read_text()
+    reboots_before = (base/"reboots").read_text() if (base/"reboots").exists() else ""
+    log = run("",0)
+    assert "LOGS_ONLY: DONE" in log, log
+    got = [f for f in (usb/"AALOGS").glob("*/aawireless.log")]
+    assert len(got)==1 and got[0].read_text()=="radio", got
+    assert (hdd/"logs/aawireless.log").read_text()=="radio"   # kept on the car
+    assert (flash/"AAPlugin.so").read_text()==before          # nothing installed
+    reboots_after = (base/"reboots").read_text() if (base/"reboots").exists() else ""
+    assert reboots_after==reboots_before                      # no reboot
+print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install, logs only")
+

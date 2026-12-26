@@ -44,7 +44,6 @@ PLUG=/mnt/EFS_RO/Hmi/data/ro/Plugins
 TARGET="$PLUG/AAP"
 LEGACY="$PLUG/CMD"
 V=/tmp/aap_dspload
-[ -d "$PAY" ] || exit 0
 echo "AAPlugin installer @VERSION@ (verified rollback v1)" > "$LOG" || exit 80
 exec >> "$LOG" 2>&1
 flush() { [ "${STUCK:-0}" = 1 ] && return 0; /bin/sync 2>/dev/null; sync 2>/dev/null; }
@@ -56,8 +55,47 @@ mkd() {
  mkdir "$1"
  [ -d "$1" ]
 }
-STEP="0 START"
+# The progress of the installer: the splash reads it from /tmp/aap_progress.
+# It has to be defined before the first call to it: a shell that does not know
+# the function yet says "command not found" and writes nothing.
 prog() { STEP="$*"; echo "$*" > /tmp/aap_progress; }
+# The splash shows the progress on the screen of the car, so that a stick that
+# only wants the logs says so too.
+prog "2 STARTING"
+if [ -f "$PAY/aapsplash" ]; then
+ cp "$PAY/aapsplash" /tmp/aapsplash && chmod 755 /tmp/aapsplash && { LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH /tmp/aapsplash 300 "$USB" </dev/null >/dev/null 2>&1 & echo "SPLASH_STARTED"; }
+fi
+
+# A stick that asks for nothing but the logs. The car has one USB port: the
+# wireless dongle goes in for the test, and the stick goes in afterwards to
+# fetch what the test left behind. Nothing is installed, nothing is touched on
+# the flash and the car does not reboot.
+if [ -f "$USB/AAPLOGS" ]; then
+ LOGS_ONLY=1
+ prog "50 COLLECTING LOGS"
+ LOGSET=
+ for F in "$DIR"/logs/*; do
+  [ -f "$F" ] || continue
+  if [ -z "$LOGSET" ]; then
+   mkd "$USB/AALOGS" || { echo LOG_DIR_FAILED; exit 84; }
+   I=1
+   while [ "$I" -le 99 ]; do
+    if mkdir "$USB/AALOGS/$I" 2>/dev/null; then LOGSET="$USB/AALOGS/$I"; break; fi
+    I=$((I + 1))
+   done
+   [ -n "$LOGSET" ] || { echo LOG_DIR_FULL; exit 84; }
+   echo "LOGS -> AALOGS/$I"
+  fi
+  B=${F##*/}
+  cp "$F" "$LOGSET/$B" && echo "LOG_COPIED $B" || echo "LOG_RETAINED $B"
+ done
+ echo "LOGS_ONLY: DONE"
+ prog "100 LOGS DONE - THE STICK CAN BE TAKEN OUT"
+ flush
+ exit 0
+fi
+[ -d "$PAY" ] || exit 0
+STEP="0 START"
 RW=0
 TX=0
 PREV="$DIR/.install-prev"
@@ -95,11 +133,6 @@ finish() {
 trap 'finish $?' EXIT
 trap 'exit 89' HUP INT TERM
 date 2>/dev/null
-prog "2 STARTING"
-if [ -f "$PAY/aapsplash" ]; then
- cp "$PAY/aapsplash" /tmp/aapsplash && chmod 755 /tmp/aapsplash && { LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH /tmp/aapsplash 300 "$USB" </dev/null >/dev/null 2>&1 & echo "SPLASH_STARTED"; }
-fi
-
 # Verify the helper before using it for log and payload comparisons.
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || { echo NO_HELPER; exit 81; }
 "$V" verify "$V" "$PAY/dspload" || { echo HELPER_BAD; exit 81; }
