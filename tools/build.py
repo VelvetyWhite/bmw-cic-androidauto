@@ -214,7 +214,9 @@ def build_aawireless(t, b, mbedtls):
         t.run('ntosh-gcc-3.3.5', flags + ['-c', f, '-o', o], quiet=True)
         objs.append(o)
     exe = b / 'aawireless'
-    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-o', exe] + objs + ['-lusbdi', '-lm', '-lc'])
+    # The USB client API runs on the car: the target carries the library, the car
+    # carries the one that is loaded.
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-o', exe] + objs + ['-lusbdi', '-lc'])
     t.run('ntosh-strip', ['--strip-unneeded', exe])
     return exe
 
