@@ -70,6 +70,7 @@ static int g_link_fd = -1;
 static struct wl_wireless *g_wl;
 static struct aa_wpp *g_wpp;
 static struct wl_stream *g_stream;
+static uint16_t g_bound_port;      /* the port the projection endpoint listens on */
 static int g_sock = -1;
 static volatile int g_stop;
 /* The connection to the phone is over. The two proxy threads watch it: they must
@@ -250,7 +251,7 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
     cfg.passphrase = wl_wireless_passphrase(g_wl);
     cfg.channel = (uint8_t)wl_wireless_channel(g_wl);
     cfg.ip_address = wl_wireless_ipv4(g_wl);
-    cfg.port = WPP_PROJECTION_PORT;
+    cfg.port = g_bound_port ? g_bound_port : WPP_PROJECTION_PORT;
     cfg.send = wl_wpp_send;
     cfg.user = stream;
     cfg.on_ready = wpp_ready;
@@ -424,6 +425,7 @@ int main(int argc, char **argv)
     /* The projection endpoint. The phone connects here after it joined the
      * access point. */
     listen_fd = wl_sock_tcp_listen(0, WPP_PROJECTION_PORT, &bound_port);
+    g_bound_port = (uint16_t)bound_port;
     if (listen_fd < 0) {
         LOGE(TAG, "cannot listen on the port %d", WPP_PROJECTION_PORT);
         snprintf(g_link->fail, sizeof g_link->fail, "cannot listen on the port");

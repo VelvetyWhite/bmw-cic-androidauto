@@ -22,25 +22,36 @@
 
 /* The message types.
  *
- * Two sources give the numbers and they disagree. The protocol buffer
- * definitions name the phone's own enum (MESSAGE_WIFI_VERSION_REQUEST_BT and
- * so on) and give the ordinals used here. The reference document lists the
- * same messages with other numbers. The numbers below are the ones from the
- * protocol buffers; the other set is one #define away, because the first test
- * against a phone settles it. */
+ * The numbers are the ones the phone uses on the air, from the two analyses of
+ * the protocol that agree on them (the reference document of the projection
+ * protocol and the notes of the head unit that talks to a phone of the same
+ * generation).  A wrong number makes the phone ignore every message and hang
+ * up on the channel, which is what a phone that pairs and drops does.
+ *
+ * The field numbers inside the messages are the other half of it: the analyses
+ * disagree there, one set for the phones of the 16.x generation and one for
+ * the newer ones.  The numbers below are the newer set; the older one is a
+ * #define away. */
 enum {
     WPP_WIFI_START_REQUEST = 1,
     WPP_WIFI_INFO_REQUEST = 2,        /* deprecated */
-    WPP_WIFI_VERSION_REQUEST = 3,
-    WPP_WIFI_VERSION_RESPONSE = 4,
-    WPP_WIFI_INFO_RESPONSE = 5,       /* deprecated */
-    WPP_WIFI_START_RESPONSE = 6,
-    WPP_WIFI_CONNECT_STATUS = 7,      /* deprecated */
+    WPP_WIFI_INFO_RESPONSE = 3,       /* deprecated */
+    WPP_WIFI_VERSION_REQUEST = 4,
+    WPP_WIFI_VERSION_RESPONSE = 5,
+    WPP_WIFI_CONNECT_STATUS = 6,      /* deprecated */
+    WPP_WIFI_START_RESPONSE = 7,
     WPP_WIFI_PING_REQUEST = 8,
     WPP_WIFI_PING_RESPONSE = 9,
-    WPP_WIFI_SETUP_INFO = 10,
-    WPP_WIFI_CONNECTION_REJECTION = 11,
+    WPP_WIFI_CONNECTION_REJECTION = 10,
+    WPP_WIFI_SETUP_INFO = 11,
 };
+
+/* The channel type of the request: the access point is 5 GHz only. */
+#define WPP_CHANNEL_5GHZ_ONLY 1
+
+/* The state of the projection: the phone understands 0 (success) and the
+ * negative numbers for the failures. */
+#define WPP_STATUS_SUCCESS 0
 
 /* The security mode of the access point. WPA2 personal is 8. */
 #define WPP_SECURITY_WPA2_PERSONAL 8

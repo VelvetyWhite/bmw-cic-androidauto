@@ -84,6 +84,16 @@ static uint64_t get_varint(const uint8_t *p, size_t n, uint32_t *field)
     return v;
 }
 
+/* A protobuf message with one bytes field. */
+static size_t put_bytes(uint8_t *p, uint32_t field, const uint8_t *d, size_t n)
+{
+    size_t o = 0;
+    p[o++] = (uint8_t)((field << 3) | 2);
+    p[o++] = (uint8_t)n;
+    memcpy(p + o, d, n);
+    return o + n;
+}
+
 int main(void)
 {
     struct aa_wpp_cfg cfg;
@@ -110,16 +120,49 @@ int main(void)
     assert(aa_wpp_start(w) == 0);
     assert(sent_n >= 4);
     assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_VERSION_REQUEST);
+    /* The numbers are the ones the phone uses on the air: a wrong one makes it
+     * ignore every message and hang up on the channel. */
+    assert(WPP_WIFI_START_REQUEST == 1);
+    assert(WPP_WIFI_VERSION_REQUEST == 4);
+    assert(WPP_WIFI_VERSION_RESPONSE == 5);
+    assert(WPP_WIFI_START_RESPONSE == 7);
+    assert(WPP_WIFI_PING_REQUEST == 8);
+    assert(WPP_WIFI_PING_RESPONSE == 9);
+    assert(WPP_WIFI_CONNECTION_REJECTION == 10);
+    assert(WPP_WIFI_SETUP_INFO == 11);
 
-    /* 2. The phone answers: the setup information and the start request go out. */
+    /* 2. The phone answers: the start request goes out, with the endpoint the
+     *    phone has to dial. */
     sent_n = 0;
     n = put_varint(payload, 1, 1);              /* major version */
     n += put_varint(payload + n, 2, 4);         /* minor version */
+    n += put_varint(payload + n, 4, 0);         /* the status: success */
+    { uint8_t token[4] = {0x11, 0x22, 0x33, 0x44};   /* the setup token */
+      n += put_bytes(payload + n, 7, token, sizeof token); }
     n = make_frame(frame, WPP_WIFI_VERSION_RESPONSE, payload, n);
     assert(aa_wpp_feed(w, frame, n) == (int)n);
     assert(sent_n > 0);
-    /* the first frame out is the setup information */
-    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_SETUP_INFO);
+    /* the frame out is the start request, with the endpoint */
+    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_START_REQUEST);
+    {
+        size_t plen = ((size_t)sent[0] << 8) | sent[1];
+        const uint8_t *p = sent + 4;
+        size_t o = 0;
+        int ip = 0;
+        while (o + 2 <= plen) {
+            uint32_t key = p[o++];
+            uint32_t field = key >> 3, wire = key & 7;
+            if (wire == 2) {
+                uint32_t l = p[o++];
+                if (field == 1) ip = (l == 12) && (memcmp(p + o, "192.168.50.1", 12) == 0);
+                o += l;
+            } else if (wire == 0) {
+                while (o < plen && (p[o] & 0x80)) o++;
+                if (o < plen) o++;
+            } else break;
+        }
+        assert(ip);
+    }
 
     /* 3. A ping is answered with the same timestamp. */
     sent_n = 0;
@@ -138,17 +181,34 @@ int main(void)
         assert(echoed == 1234567890123ull);   /* the whole number, not half of it */
     }
 
-    /* 4. A frame that arrives in two pieces is still understood. */
+    /* 4. A frame that arrives in two pieces is still understood. The phone
+     *    answers the start request with its own start response: that is when
+     *    the projection is under way. */
     sent_n = 0;
     n = put_varint(payload, 3, 0);              /* the status of the start answer */
     n = make_frame(frame, WPP_WIFI_START_RESPONSE, payload, n);
-    assert(aa_wpp_feed(w, frame, 5) == 5);
     assert(ready_calls == 0);
+    assert(aa_wpp_feed(w, frame, 5) == 5);
     assert(aa_wpp_feed(w, frame + 5, n - 5) == (int)(n - 5));
     assert(ready_calls == 1);
     assert(aa_wpp_is_ready(w));
 
-    /* 5. A rejection is reported. */
+    /* 5. The legacy path: the phone asks for the credentials and gets them. */
+    sent_n = 0;
+    n = make_frame(frame, WPP_WIFI_INFO_REQUEST, payload, 0);
+    assert(aa_wpp_feed(w, frame, n) == (int)n);
+    assert(sent_n > 0);
+    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_INFO_RESPONSE);
+    /* the network name is in the first field of the answer */
+    {
+        size_t plen = ((size_t)sent[0] << 8) | sent[1];
+        assert(plen > 2);
+        assert(sent[4] == 0x0a);   /* field 1, bytes */
+        assert(sent[5] == 7);       /* the length of "BMW CIC" */
+        assert(memcmp(sent + 6, "BMW CIC", 7) == 0);
+    }
+
+    /* 6. A rejection is reported. */
     n = put_varint(payload, 1, 9);
     n = make_frame(frame, WPP_WIFI_CONNECTION_REJECTION, payload, n);
     assert(aa_wpp_feed(w, frame, n) == (int)n);

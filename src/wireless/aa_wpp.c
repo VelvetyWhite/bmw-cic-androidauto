@@ -263,6 +263,7 @@ struct aa_wpp {
     int state;
     uint8_t rx[WPP_RX_MAX]; /* the bytes of a frame that did not fit in one read */
     size_t rx_n;
+    int version_status;   /* what the phone answered: 0 is success */
 };
 
 struct aa_wpp *aa_wpp_create(const struct aa_wpp_cfg *cfg)
@@ -321,51 +322,17 @@ static int wpp_send_version_request(struct aa_wpp *w)
     memset(&msg, 0, sizeof msg);
     pb_int32(&msg, 1, 1); /* major version */
     pb_int32(&msg, 2, 0); /* minor version */
-    if (w->cfg.channel != 0) {
-        pb_int32(&msg, 4, w->cfg.channel); /* supported channels */
+    pb_int32(&msg, 3, WPP_CHANNEL_5GHZ_ONLY); /* the channel type we offer */
+    {   /* who we are: the phone shows the head unit in its list */
+        struct pb hu;
+        memset(&hu, 0, sizeof hu);
+        pb_string(&hu, 1, "BMW");
+        pb_string(&hu, 2, "CIC HIGH");
+        pb_msg(&msg, 5, &hu);
+        pb_free(&hu);
     }
     rc = wpp_send(w, WPP_WIFI_VERSION_REQUEST, &msg);
     pb_free(&msg);
-    return rc;
-}
-
-/* The setup information: the access point and the endpoint. */
-static int wpp_send_setup_info(struct aa_wpp *w)
-{
-    struct pb msg, ap, ep;
-    int rc;
-    memset(&msg, 0, sizeof msg);
-    memset(&ap, 0, sizeof ap);
-    memset(&ep, 0, sizeof ep);
-
-    pb_int32(&msg, 1, 1); /* major version */
-    pb_int32(&msg, 2, 0); /* minor version */
-
-    if (w->cfg.ip_address != NULL) {
-        pb_string(&ep, 1, w->cfg.ip_address);
-    }
-    pb_int32(&ep, 2, w->cfg.port ? w->cfg.port : WPP_PROJECTION_PORT);
-
-    if (w->cfg.ssid != NULL) {
-        pb_string(&ap, 1, w->cfg.ssid);
-    }
-    if (w->cfg.bssid != NULL) {
-        pb_string(&ap, 2, w->cfg.bssid);
-    }
-    if (w->cfg.passphrase != NULL) {
-        pb_string(&ap, 3, w->cfg.passphrase);
-    }
-    pb_int32(&ap, 4, WPP_SECURITY_WPA2_PERSONAL);
-    if (w->cfg.channel != 0) {
-        pb_int32(&ap, 6, w->cfg.channel);
-    }
-
-    pb_msg(&msg, 4, &ep);  /* the projection endpoint */
-    pb_msg(&msg, 5, &ap);  /* the access point */
-    rc = wpp_send(w, WPP_WIFI_SETUP_INFO, &msg);
-    pb_free(&msg);
-    pb_free(&ap);
-    pb_free(&ep);
     return rc;
 }
 
@@ -384,13 +351,57 @@ static int wpp_send_start_request(struct aa_wpp *w)
     return rc;
 }
 
-/* The answer to a ping: the same timestamp, in milliseconds. */
-static int wpp_send_ping_response(struct aa_wpp *w, uint64_t timestamp)
+/* The legacy path: the phone asks for the credentials of the network and we
+ * answer with them. The setup information is the newer way of saying the same,
+ * and a phone may use either. */
+static int wpp_send_info_response(struct aa_wpp *w)
 {
     struct pb msg;
     int rc;
     memset(&msg, 0, sizeof msg);
-    pb_uint64(&msg, 1, timestamp);
+    if (w->cfg.ssid != NULL) {
+        pb_string(&msg, 1, w->cfg.ssid);
+    }
+    if (w->cfg.passphrase != NULL) {
+        pb_string(&msg, 2, w->cfg.passphrase);
+    }
+    if (w->cfg.bssid != NULL) {
+        pb_string(&msg, 3, w->cfg.bssid);
+    }
+    pb_int32(&msg, 4, WPP_SECURITY_WPA2_PERSONAL);
+    pb_int32(&msg, 5, 0);                 /* the access point is ours: static */
+    rc = wpp_send(w, WPP_WIFI_INFO_RESPONSE, &msg);
+    pb_free(&msg);
+    return rc;
+}
+
+/* The start response: the endpoint the phone has to dial and the state. The
+ * head unit sends it; the phone may send one too, and may send an empty start
+ * request instead of waiting for ours. */
+static int wpp_send_start_response(struct aa_wpp *w)
+{
+    struct pb msg;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    if (w->cfg.ip_address != NULL) {
+        pb_string(&msg, 1, w->cfg.ip_address);
+    }
+    pb_int32(&msg, 2, w->cfg.port ? w->cfg.port : WPP_PROJECTION_PORT);
+    pb_int32(&msg, 3, WPP_STATUS_SUCCESS);
+    rc = wpp_send(w, WPP_WIFI_START_RESPONSE, &msg);
+    pb_free(&msg);
+    return rc;
+}
+
+/* The answer to a ping: the same timestamp, in the field the phone used. The
+ * two analyses of the protocol disagree about the number of that field, so the
+ * answer echoes the request as it came in. */
+static int wpp_send_ping_response(struct aa_wpp *w, const uint8_t *payload, size_t len)
+{
+    struct pb msg;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    pb_raw(&msg, payload, len);
     rc = wpp_send(w, WPP_WIFI_PING_RESPONSE, &msg);
     pb_free(&msg);
     return rc;
@@ -410,14 +421,18 @@ static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *paylo
         switch (type) {
         case WPP_WIFI_VERSION_RESPONSE:
             if (field == 1) {
-                major = (unsigned)r.val;
+                major = (unsigned)r.val;    /* the number of the field differs */
             }
             else if (field == 2) {
                 minor = (unsigned)r.val;
             } else if (field == 3) {
                 LOGI(TAG, "the phone serial is %.*s", (int)r.len, (const char *)r.data);
             } else if (field == 4) {
+                w->version_status = (int)r.val;
                 LOGI(TAG, "the phone version status is %u", (unsigned)r.val);
+            }
+            else if (field == 7) {
+                LOGI(TAG, "the phone gave a setup token of %u bytes", (unsigned)r.len);
             } else {
                 /* a field the head unit does not know: ignore it */
             }
@@ -428,13 +443,11 @@ static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *paylo
             }
             break;
         case WPP_WIFI_PING_REQUEST:
-            if (field == 1) {
-                LOGD(TAG, "a ping from the phone");
-                if (wpp_send_ping_response(w, r.val) != 0) {
-                    LOGW(TAG, "the ping could not be answered");
-                }
-            }
-            break;
+            break;         /* answered once, after the fields are read */
+        case WPP_WIFI_START_REQUEST:
+            break;         /* answered once, after the fields are read */
+        case WPP_WIFI_INFO_REQUEST:
+            break;         /* answered once, after the fields are read */
         case WPP_WIFI_CONNECTION_REJECTION:
             if (field == 1) {
                 LOGW(TAG, "the phone refused the connection: reason %u", (unsigned)r.val);
@@ -450,17 +463,39 @@ static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *paylo
 
     if (type == WPP_WIFI_VERSION_RESPONSE) {
         LOGI(TAG, "the phone speaks WPP version %u.%u", major, minor);
-    } else {
-        /* only the version response is reported */
+    } else if (type == WPP_WIFI_INFO_REQUEST) {
+        /* The phone asks for the credentials of the network. */
+        LOGI(TAG, "the phone asked for the credentials of the network");
+        if (wpp_send_info_response(w) != 0) {
+            LOGW(TAG, "the credentials could not be sent");
+        }
+    } else if (type == WPP_WIFI_START_REQUEST) {
+        /* The phone starts the projection itself: it sends the request when the
+         * head unit did not, and waits for the answer. */
+        LOGI(TAG, "the phone asked to start the projection");
+        if (wpp_send_start_response(w) != 0) {
+            LOGW(TAG, "the start answer could not be sent");
+        }
+    } else if (type == WPP_WIFI_PING_REQUEST) {
+        /* The answer carries the timestamp in the field the phone used: the two
+         * analyses of the protocol disagree about the number of that field. */
+        LOGD(TAG, "a ping from the phone");
+        if (wpp_send_ping_response(w, payload, len) != 0) {
+            LOGW(TAG, "the ping could not be answered");
+        }
     }
 
     /* What to answer next. */
     if ((type == WPP_WIFI_VERSION_RESPONSE) && (w->state == WPP_STATE_VERSION_SENT)) {
-        LOGI(TAG, "the phone answered the version request: sending the setup information");
-        w->state = WPP_STATE_SETUP_SENT;
-        if (wpp_send_setup_info(w) != 0) {
+        if (w->version_status != 0) {
+            LOGW(TAG, "the phone does not accept this version: status %d", w->version_status);
             return;
         }
+        LOGI(TAG, "the phone answered the version request: sending the start request");
+        w->state = WPP_STATE_SETUP_SENT;
+        /* The start request: the endpoint the phone has to dial. The phone
+         * answers with its own start response, or asks for the credentials of
+         * the network first. */
         if (wpp_send_start_request(w) != 0) {
             return;
         }

@@ -105,9 +105,13 @@ int main(void)
     assert(rl > 0);
     assert(rsp[0] == 0x07); /* SDP_SERVICE_SEARCH_ATTR_RSP */
     assert(has_bytes(rsp, rl, AA_UUID, 16)); /* the class list carries the UUID */
-    /* The protocol list: L2CAP (0x0100) then RFCOMM (0x0003) with the channel. */
+    /* The protocol list: L2CAP with the RFCOMM port (0x0003), then RFCOMM with
+     * the channel. The port must be the one the radio listens on: a phone that
+     * reads another one connects nowhere and says "couldn't connect". */
     static const uint8_t want_proto[] = {0x19, 0x00, 0x03, 0x08, BT_SDP_AA_SERVER_CH};
     assert(has_bytes(rsp, rl, want_proto, sizeof want_proto));
+    static const uint8_t want_l2cap[] = {0x19, 0x03, 0x00};
+    assert(has_bytes(rsp, rl, want_l2cap, sizeof want_l2cap));
     assert(BT_SDP_AA_SERVER_CH != BT_SDP_IAP2_SERVER_CH);
 
     /* 3. The iAP2 record must still be found by its own UUID. */

@@ -841,8 +841,16 @@ static int hci_init_controller(struct bt_stack *bt)
     (void)hci_cmd_sync(bt, HCI_OP_WRITE_LOCAL_NAME, name_buf, sizeof(name_buf), rp, sizeof(rp),
                        2000);
 
-    /* Class of Device: 0x200408 (Audio | Hands-free / Car Audio). */
-    uint8_t cod[3] = {0x08, 0x04, 0x20};
+    /* Class of Device: 0x200420. The octets are the 24 bits of the field, the
+     * least significant first: the minor device class (bits 2 to 7) in the first
+     * one, the major device class (bits 8 to 12) in the second, the major
+     * service classes in the third.
+     *
+     * The minor class is 0x08, Car Audio, and the major is Audio/Video. It was
+     * 0x02, Hands-free: the phone showed a headset icon, and the Android Auto
+     * app of the phone looks for a car. The Audio service class is set, so the
+     * phone pairs the device as an audio device. */
+    uint8_t cod[3] = {0x20, 0x04, 0x20};
     (void)hci_cmd_sync(bt, HCI_OP_WRITE_CLASS_OF_DEV, cod, sizeof(cod), rp, sizeof(rp), 2000);
 
     /* Enable Secure Simple Pairing (SSP). */

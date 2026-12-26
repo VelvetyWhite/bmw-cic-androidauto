@@ -104,10 +104,17 @@ static const uint8_t A_IAP2_CLASS[] = {0x35, 17, 0x1c, 0x00, 0x00, 0x00, 0x00, 0
                                        0xde, 0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xff};
 static const uint8_t A_IAP2_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x01, 0x00, /* L2CAP */
                                        0x35, 5, 0x19, 0x00, 0x03, 0x08, BT_SDP_IAP2_SERVER_CH};
-/* The Android Auto service class: one 128 bit UUID. */
-static const uint8_t A_AA_CLASS[] = {0x19, 16, 0x4d, 0xe1, 0x7a, 0x00, 0x52, 0xcb, 0x11, 0xe6,
-                                     0xbd, 0xf4, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66};
-static const uint8_t A_AA_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x01, 0x00, /* L2CAP */
+/* The Android Auto service class: the 128 bit UUID of the service and the
+ * serial port one (0x1101). The head unit that works in the field publishes
+ * both, and the phone looks for the pair. */
+static const uint8_t A_AA_CLASS[] = {0x35, 22, 0x19, 16, 0x4d, 0xe1, 0x7a, 0x00, 0x52,
+                                     0xcb, 0x11, 0xe6, 0xbd, 0xf4, 0x08, 0x00, 0x20, 0x0c,
+                                     0x9a, 0x66, 0x19, 0x02, 0x01, 0x11};
+/* The Android Auto service runs over RFCOMM: the L2CAP port is 0x0003. The iAP2
+ * service of the CarPlay port uses 0x0001, which is an Apple quirk and does not
+ * belong here: a phone that reads this record connects to the port the radio
+ * does not listen on, and gives up with "couldn't connect". */
+static const uint8_t A_AA_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x03, 0x00, /* L2CAP, RFCOMM */
                                      0x35, 5, 0x19, 0x00, 0x03, 0x08, BT_SDP_AA_SERVER_CH};
 static const uint8_t A_BROWSE[] = {0x35, 3, 0x19, 0x10, 0x02};
 static const uint8_t A_AVAIL[] = {0x08, 0xff};
