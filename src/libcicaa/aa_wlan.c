@@ -62,6 +62,11 @@ static void nap_ms(int ms)
  * has gone away does not hold the session for ever. */
 #define AA_WLAN_SEND_TIMEOUT_MS 5000
 
+/* How long the session waits for the link of the helper. The helper writes it
+ * when it starts, which is a moment after the plugin puts the flag file there.
+ * A helper that is not running must be reported, not waited for. */
+#define AA_WLAN_LINK_WAIT_MS 2000
+
 static int t_send(void *ctx, const unsigned char *b, int n)
 {
     wl_ctx *c = ctx;
@@ -137,26 +142,34 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
     aa_wlan_hdr *h;
     int64_t end;
 
-    fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR, AA_WLAN_LINK_MODE);
-    if (fd < 0) {
-        if (lg != NULL) {
-            lg("wlan: no link (%s): the wireless helper is not running", AA_WLAN_LINK_NAME);
+    /* The helper creates the link when it starts, which can be a moment after
+     * the plugin puts the flag file there. Wait for it, but not for ever: a
+     * helper that is not running must be reported, not waited for. The link is
+     * also written after it is created, so the magic is waited for as well. */
+    end = now_ms() + AA_WLAN_LINK_WAIT_MS;
+    for (;;) {
+        fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR, AA_WLAN_LINK_MODE);
+        if (fd >= 0) {
+            p = mmap(0, AA_WLAN_BYTES, (PROT_READ | PROT_WRITE), MAP_SHARED, fd, 0);
+            if (p == MAP_FAILED) {
+                close(fd);
+                return -1;
+            }
+            h = (aa_wlan_hdr *)p;
+            if (h->magic == AA_WLAN_LINK_MAGIC) {
+                break;
+            }
+            /* The helper has the file but has not written it yet. */
+            munmap(p, AA_WLAN_BYTES);
+            close(fd);
         }
-        return -1;
-    }
-    p = mmap(0, AA_WLAN_BYTES, (PROT_READ | PROT_WRITE), MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) {
-        close(fd);
-        return -1;
-    }
-    h = (aa_wlan_hdr *)p;
-    if (h->magic != AA_WLAN_LINK_MAGIC) {
-        if (lg != NULL) {
-            lg("wlan: the link is not ours");
+        if (now_ms() >= end) {
+            if (lg != NULL) {
+                lg("wlan: no link (%s): the wireless helper is not running", AA_WLAN_LINK_NAME);
+            }
+            return -1;
         }
-        munmap(p, AA_WLAN_BYTES);
-        close(fd);
-        return -1;
+        nap_ms(50);
     }
     if (h->state == AA_WLAN_FAILED) {
         if (lg != NULL) {
@@ -176,7 +189,7 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
     c->h = h;
     c->fd = fd;
 
-    end = now_ms() + (int64_t)wait_s * 1000;
+    end = now_ms() + ((int64_t)wait_s * 1000);
     for (;;) {
         if (h->state == AA_WLAN_PHONE_IN) {
             break;
@@ -221,8 +234,9 @@ void aa_wlan_close(aa_transport_t *t)
     c = t->ctx;
     t->ctx = NULL;
     if (c->h != NULL) {
+        /* The state belongs to the helper: only it knows whether the phone is
+         * still on the line. The session says that it is done, nothing more. */
         c->h->session_taken = 0;
-        c->h->state = AA_WLAN_PHONE_OUT;
         munmap(c->h, AA_WLAN_BYTES);
     }
     if (c->fd >= 0) {

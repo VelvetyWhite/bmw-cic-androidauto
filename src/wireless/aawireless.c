@@ -26,7 +26,9 @@
  *      program takes it and says the phone is on the line.
  *   5. From then on the bytes of the session travel through the shared link.
  *
- * The program ends when the phone is gone.
+ * The program ends when the plugin stops it (SIGTERM). The radio stays up
+ * between the connections: the phone may come back, and a second session may
+ * follow the first one.
  */
 #include "aa_wlan_link.h"
 #include "aa_wpp.h"
@@ -36,9 +38,12 @@
 #include "wl_sock.h"
 #include "wl_wireless.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +72,10 @@ static struct aa_wpp *g_wpp;
 static struct wl_stream *g_stream;
 static int g_sock = -1;
 static volatile int g_stop;
+/* The connection to the phone is over. The two proxy threads watch it: they must
+ * end before the next connection starts, or the bytes of two phones would end up
+ * in the same ring. */
+static volatile int g_conn_end;
 
 static int64_t wl_now_ms(void)
 {
@@ -120,8 +129,6 @@ static int link_open(void)
         h->rx.rpos = 0;
         h->tx.wpos = 0;
         h->tx.rpos = 0;
-        h->rx.bytes = 0;
-        h->tx.bytes = 0;
     }
     h->fail[0] = 0;
     g_link = h;
@@ -134,6 +141,28 @@ static void link_state(uint32_t state)
     if (g_link != NULL) {
         g_link->state = state;
     }
+}
+
+/* The rings belong to one connection: what is left of the last one is not part
+ * of the next session. The helper resets them before it says the phone is in,
+ * so the session, which only reads the state, never sees a half written ring. */
+static void link_reset(void)
+{
+    if (g_link == NULL) {
+        return;
+    }
+    g_link->rx.wpos = 0;
+    g_link->rx.rpos = 0;
+    g_link->tx.wpos = 0;
+    g_link->tx.rpos = 0;
+}
+
+/* The plugin stops the helper with a signal. The handler only sets the flag:
+ * everything else happens in the main loop, where it is safe. */
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
 }
 
 /* ---- the Bluetooth side: the wireless projection protocol ---- */
@@ -166,12 +195,15 @@ static void *rfcomm_reader(void *arg)
     uint8_t buf[512];
     for (;;) {
         int n = s->read(s, buf, sizeof buf, 500);
-        if ((g_stop != 0) || (n < 0)) {
+        if ((g_stop != 0) || (g_conn_end != 0) || (n < 0)) {
             break;
         }
         if ((n > 0) && (g_wpp != NULL)) {
             if (aa_wpp_feed(g_wpp, buf, (size_t)n) < 0) {
+                /* The stream is out of step: there is no way to find the next
+                 * frame in it. The link is over. */
                 LOGW(TAG, "the phone sent something the protocol does not understand");
+                break;
             }
         }
     }
@@ -244,7 +276,7 @@ static void *sock_to_session(void *arg)
             want = (uint32_t)n - (uint32_t)off;
             room = aa_wlan_room(&g_link->rx);
             while (room == 0) {
-                if (g_stop != 0) {
+                if ((g_stop != 0) || (g_conn_end != 0)) {
                     return 0;
                 }
                 wl_nap_ms(2);
@@ -268,7 +300,7 @@ static void *session_to_sock(void *arg)
     for (;;) {
         uint32_t pending = aa_wlan_pending(&g_link->tx);
         uint32_t n;
-        if (g_stop != 0) {
+        if ((g_stop != 0) || (g_conn_end != 0)) {
             break;
         }
         if (pending == 0) {
@@ -314,11 +346,17 @@ int main(int argc, char **argv)
     struct wl_rtl_qnx *qnx;
     struct wl_wireless_cfg cfg;
     pthread_t t1, t2;
+    bool have_t1 = false, have_t2 = false;
     int64_t deadline;
     int bound_port = 0;
     int listen_fd = -1;
 
     wl_log_threshold = WL_LOG_INFO;
+
+    /* The plugin stops the helper with SIGTERM: the radio must go down in an
+     * orderly way, not with the process in the middle of a transfer. */
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
 
     /* argv[1]: the log file. The plugin gives it when logging is on. */
     if ((argc > 1) && (argv[1] != NULL) && (argv[1][0] != '\0')) {
@@ -380,34 +418,64 @@ int main(int argc, char **argv)
     }
     LOGI(TAG, "waiting for the phone on the port %d", bound_port);
 
+    /* The radio stays up until the plugin stops the helper: the phone may join
+     * the access point again, and a second session may follow the first one. */
     for (;;) {
         struct wl_addr peer;
         int fd = wl_sock_accept(listen_fd, 1000, &peer);
         if (fd == WL_SOCK_ACCEPT_TIMEOUT) {
+            if (g_stop != 0) {
+                break;
+            }
             continue;
         }
         if (fd < 0) {
-            break;
+            if (g_stop != 0) {
+                break;
+            }
+            LOGW(TAG, "cannot take the phone's connection: %d", errno);
+            wl_nap_ms(200);
+            continue;
         }
         g_sock = fd;
+        link_reset();
         LOGI(TAG, "the phone is on the line");
         link_state(AA_WLAN_PHONE_IN);
         g_link->peer_ip = 0;
-        if (pthread_create(&t1, NULL, sock_to_session, 0) == 0) {
-            pthread_detach(t1);
+        g_conn_end = 0;
+        have_t1 = (pthread_create(&t1, NULL, sock_to_session, 0) == 0);
+        have_t2 = (pthread_create(&t2, NULL, session_to_sock, 0) == 0);
+        if (!have_t1 || !have_t2) {
+            LOGE(TAG, "cannot start the threads of the connection");
+            g_conn_end = 1;
         }
-        if (pthread_create(&t2, NULL, session_to_sock, 0) == 0) {
-            pthread_detach(t2);
+        /* Wait for the phone to go. Only the helper writes the state: the session
+         * does not know whether the phone is still on the line. */
+        while ((g_link->state == AA_WLAN_PHONE_IN) && (g_stop == 0)) {
+            wl_nap_ms(200);
         }
-        break;
-    }
-
-    /* Wait for the phone to go. */
-    while (g_link->state == AA_WLAN_PHONE_IN) {
-        wl_nap_ms(200);
+        if (g_stop != 0) {
+            break;
+        }
+        /* The phone is gone: close the connection and wait for the next one. */
+        LOGI(TAG, "the phone is gone: waiting for the next one");
+        link_state(AA_WLAN_PHONE_OUT);
+        g_conn_end = 1;
+        if (g_sock >= 0) {
+            wl_sock_shutdown(g_sock);
+            wl_sock_close(g_sock);
+            g_sock = -1;
+        }
+        if (have_t1) {
+            pthread_join(t1, NULL);
+        }
+        if (have_t2) {
+            pthread_join(t2, NULL);
+        }
     }
 
     g_stop = 1;
+    g_conn_end = 1;
     if (g_sock >= 0) {
         wl_sock_shutdown(g_sock);
         wl_sock_close(g_sock);

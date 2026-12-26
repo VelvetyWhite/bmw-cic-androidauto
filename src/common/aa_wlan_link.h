@@ -47,8 +47,6 @@ enum {
 typedef struct {
     volatile uint32_t wpos;
     volatile uint32_t rpos;
-    volatile uint32_t bytes;
-    uint32_t pad;
 } aa_wlan_ring;
 
 typedef struct {
@@ -74,6 +72,15 @@ static inline uint8_t *aa_wlan_rx_data(aa_wlan_hdr *h)
 static inline uint8_t *aa_wlan_tx_data(aa_wlan_hdr *h)
 {
     return (uint8_t *)h + sizeof(aa_wlan_hdr) + AA_WLAN_RING_SIZE;
+}
+
+/* The compiler must not move the bytes of a ring past the position that
+ * publishes them. The C standard leaves that open: a volatile access is
+ * ordered against the other volatile accesses, not against the ordinary ones.
+ * The barrier says that the memory is as it is. */
+static inline void aa_wlan_barrier(void)
+{
+    __asm__ __volatile__("" ::: "memory");
 }
 
 /* How much room is left in a ring. */
@@ -106,8 +113,9 @@ static inline void aa_wlan_ring_write(aa_wlan_ring *r, uint8_t *data, const uint
     if (n > first) {
         memcpy(data, b + first, n - first);
     }
+    /* The bytes are in place before the position that publishes them. */
+    aa_wlan_barrier();
     r->wpos += n;
-    r->bytes += n;
 }
 
 /* Reads up to n bytes out of a ring. Returns how many were read. */
@@ -130,6 +138,8 @@ static inline uint32_t aa_wlan_ring_read(aa_wlan_ring *r, uint8_t *data, uint8_t
     if (have > first) {
         memcpy(b + first, data, have - first);
     }
+    /* The bytes are read before the position that frees them. */
+    aa_wlan_barrier();
     r->rpos += have;
     return have;
 }

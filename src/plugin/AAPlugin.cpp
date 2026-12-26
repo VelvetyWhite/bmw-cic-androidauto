@@ -2316,7 +2316,19 @@ static void wlan_stop(void) {
 }
 
 static int wlan_start(void) {
-    if (g_wlan_pid > 0) return 0;
+    if (g_wlan_pid > 0) {
+        /* Is the helper still there? A helper that gave up (no dongle) is gone,
+         * and the button must start a new one instead of doing nothing. */
+        int st = 0;
+        int r = waitpid(g_wlan_pid, &st, WNOHANG);
+        if (r == g_wlan_pid) {
+            g_wlan_pid = 0;
+        } else if (r < 0) {
+            g_wlan_pid = 0;   /* not our child any more */
+        } else {
+            return 0;         /* still running */
+        }
+    }
     if (!file_exists(AAP_WLAN_BIN)) return -1;
     g_wlan_pid = spawnl(P_NOWAIT, AAP_WLAN_BIN, AAP_WLAN_BIN, "run",
                         g_logs ? AAP_LOGDIR "/aawireless.log" : "", (char*)0);

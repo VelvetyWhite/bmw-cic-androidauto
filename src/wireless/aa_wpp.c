@@ -111,6 +111,15 @@ static void pb_uint32(struct pb *p, uint32_t field, uint32_t v)
     pb_varint(p, v);
 }
 
+/* A 64 bit number. The protocol buffers hold it as a varint, which is what a
+ * 32 bit field would hold as well: a timestamp that does not fit in 32 bits
+ * must not be cut in half. */
+static void pb_uint64(struct pb *p, uint32_t field, uint64_t v)
+{
+    pb_key(p, field, 0);
+    pb_varint(p, v);
+}
+
 static void pb_bytes(struct pb *p, uint32_t field, const void *d, size_t n)
 {
     pb_key(p, field, 2);
@@ -242,10 +251,17 @@ static int pbr_next(struct pbr *r, uint32_t *field, uint32_t *wire)
 
 enum { WPP_STATE_IDLE, WPP_STATE_VERSION_SENT, WPP_STATE_SETUP_SENT, WPP_STATE_READY };
 
+/* The room for the bytes of a frame that did not fit in one read. */
+#define WPP_RX_MAX 1024u
+
+/* The longest payload the parser takes. A frame that says more is not a frame
+ * this parser can hold: the stream is broken and cannot be put back in step. */
+#define WPP_MAX_PAYLOAD (WPP_RX_MAX - 4u)
+
 struct aa_wpp {
     struct aa_wpp_cfg cfg;
     int state;
-    uint8_t rx[1024]; /* the bytes of a frame that did not fit in one read */
+    uint8_t rx[WPP_RX_MAX]; /* the bytes of a frame that did not fit in one read */
     size_t rx_n;
 };
 
@@ -374,7 +390,7 @@ static int wpp_send_ping_response(struct aa_wpp *w, uint64_t timestamp)
     struct pb msg;
     int rc;
     memset(&msg, 0, sizeof msg);
-    pb_int32(&msg, 1, (int32_t)timestamp);
+    pb_uint64(&msg, 1, timestamp);
     rc = wpp_send(w, WPP_WIFI_PING_RESPONSE, &msg);
     pb_free(&msg);
     return rc;
@@ -493,6 +509,10 @@ int aa_wpp_feed(struct aa_wpp *w, const uint8_t *b, size_t n)
         /* a whole frame? */
         {
             size_t flen = ((size_t)w->rx[0] << 8) | w->rx[1];
+            if (flen > WPP_MAX_PAYLOAD) {
+                LOGE(TAG, "the phone sent a frame of %u bytes: too long", (unsigned)flen);
+                return -1;
+            }
             if (w->rx_n < (4 + flen)) {
                 return (int)o;
             }
@@ -504,7 +524,7 @@ int aa_wpp_feed(struct aa_wpp *w, const uint8_t *b, size_t n)
     while ((o + 4) <= n) {
         size_t flen = ((size_t)b[o] << 8) | b[o + 1];
         uint16_t type = (uint16_t)(((size_t)b[o + 2] << 8) | b[o + 3]);
-        if (flen > sizeof w->rx) {
+        if (flen > WPP_MAX_PAYLOAD) {
             LOGE(TAG, "the phone sent a frame of %u bytes: too long", (unsigned)flen);
             return -1;
         }
