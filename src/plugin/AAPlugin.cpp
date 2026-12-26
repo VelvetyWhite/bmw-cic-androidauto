@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include "aap_paths.h"
+#include "aa_wlan_link.h"
 #include "l1/aa_l1.h"
 
 /* QNX 6.3 libc (no C++ runtime headers available for this target). */
@@ -56,6 +57,7 @@ int waitpid(int, int*, int);
 int kill(int, int);
 int shm_open(const char*, int, ...);
 void* mmap(void*, unsigned int, int, int, int, long);
+int munmap(void*, unsigned int);
 int* __get_errno_ptr(void);
 }
 #define errno (*__get_errno_ptr())
@@ -65,6 +67,7 @@ int* __get_errno_ptr(void);
 #define WNOHANG 0x0040
 #define O_RDONLY 0x0000
 #define O_WRONLY 0x0001
+#define O_RDWR   0x0002
 #define O_APPEND 0x0008
 #define O_CREAT  0x0100
 #define O_TRUNC  0x0200
@@ -1044,6 +1047,7 @@ static int g_running, g_deferred;
 static unsigned long g_queued_ms;
 static volatile unsigned long g_run_ms;     /* our HMI job runs since (0: none) */
 static void aux_tick();
+static void wlan_ui_refresh(void);   /* the Wi-Fi button follows the helper */
 static void executor_stats(unsigned long start, unsigned long wait, int tasks) {
     static unsigned long since, count, max_wait, max_run;
     unsigned long run = (unsigned long)mono_ms() - start;
@@ -1114,6 +1118,37 @@ static int iba_queue(int task) {
  *    listening or 0x58 for playback. Restore AA media after speech if needed.
  *  - autoconnect: wait for boot and a stable USB candidate (AutoWatch below).
  * The connection calls must run on the HMI thread: one shared runnable for display and audio. */
+
+/* ---------------- the wireless helper: what it is doing ----------------
+ *
+ * The helper writes its state in the link it shares with the session: idle,
+ * starting, the radio up, the phone on the line, the phone gone, or failed with
+ * a reason.  The page follows it: a helper that gave up (no dongle) says why,
+ * instead of the button showing a wireless mode that does not exist. */
+static aa_wlan_hdr *g_wlan_link;          /* the link of the helper (read only) */
+static volatile unsigned g_wlan_state;    /* its state, read by the aux thread */
+static pid_t g_wlan_pid;                   /* the helper (the aux thread watches it) */
+static volatile int g_wlan_state_new;     /* it changed: the page must follow */
+
+/* The state of the helper, 0 when there is none. Only the aux thread calls
+ * this, so the mapping is made once and there is no race on it. */
+static unsigned wlan_helper_state(void)
+{
+    if (g_wlan_link == 0) {
+        int fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR, AA_WLAN_LINK_MODE);
+        if (fd < 0) return 0;
+        void *p = mmap(0, AA_WLAN_BYTES, 0x100 /* QNX PROT_READ */, 1 /* MAP_SHARED */, fd, 0);
+        if (p == (void *)-1) { close(fd); return 0; }
+        aa_wlan_hdr *h = (aa_wlan_hdr *)p;
+        if (h->magic != AA_WLAN_LINK_MAGIC) {
+            munmap(p, AA_WLAN_BYTES);
+            close(fd);
+            return 0;                    /* the helper has not written it yet */
+        }
+        g_wlan_link = h;
+    }
+    return g_wlan_link->state;
+}
 static bool onConnect(void* obj, const bmw::Parcel&);
 
 static int g_speech_have = 0;
@@ -1542,6 +1577,7 @@ static void dsess_apply() {
 static volatile int g_aux_stop = 0;
 #include "aa_autoconnect.h"
 #define AA_USB_NODE "/dev/io-usb/io-usb"
+
 #define AA_AUTO_MARK AAP_DIR "/autostart.run"
 #define AA_AUTO_RETRY AAP_DIR "/autostart.retry"
 typedef int (*WatchFn)(int);
@@ -1577,6 +1613,7 @@ static bool connect_aa(bmw::PluginApp*, int);
 static volatile int g_clamp = -1, g_clamp_read = 0;
 static void clamp_read();
 static void aux_tick() {
+    if (g_wlan_state_new) { g_wlan_state_new = 0; wlan_ui_refresh(); }
     if (g_auto_unmark) { g_auto_unmark = 0; auto_clear_marks(); }   /* before a new start sets its own mark */
     if (g_clamp_read) { g_clamp_read = 0; g_step = "ignition"; clamp_read(); }
     g_step = "connect";
@@ -1757,6 +1794,31 @@ static void* aux_thread(void*) {
         if (!d && shown_once) reclaim_armed = 1;
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
+        /* The radio of the helper: the switch of the Wi-Fi button follows it, and
+         * a helper that gave up has to say why. */
+        {
+            unsigned st = wlan_helper_state();
+            if (st != g_wlan_state) {
+                g_wlan_state = st;
+                g_wlan_state_new = 1;
+                alog_val("Wi-Fi: the state of the helper", (int)st);
+                iba_queue(TASK_AUX);
+            }
+            /* A helper that died leaves the mode on and nothing behind it: the
+             * button would turn the mode off instead of starting a new helper.
+             * The mode is off when the helper is gone. */
+            if (g_wlan_pid > 0) {
+                int st2 = 0;
+                if (waitpid(g_wlan_pid, &st2, WNOHANG) == g_wlan_pid) {
+                    g_wlan_pid = 0;
+                    unlink(AAP_WLAN);
+                    alog_val("Wi-Fi: the helper is gone (exit code)", (st2 >> 8) & 0xff);
+                    g_wlan_state = 0;
+                    g_wlan_state_new = 1;
+                    iba_queue(TASK_AUX);
+                }
+            }
+        }
         iba_queue((g_aux_job_connect || g_auto_unmark || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
         watch.poll((unsigned)mono_ms());
         job_watch();
@@ -2132,9 +2194,11 @@ static void aa_poll_body() {
     if (!g_recover_n) g_recover_hidden = 0;
     auto_end(picture);
     snap(g_aa_status(), st, sizeof st);
+    /* Over the air the cable is not the problem: the texts say what is. */
     show_step(app, g_user_off ? "AA disconnected" : g_recover_n ? "Reconnecting phone" :
-                   str_eq(st, "No phone") ? "Check the phone cable" :
+                   str_eq(st, "No phone") ? (file_exists(AAP_WLAN) ? "No phone on Wi-Fi" : "Check the phone cable") :
                    str_eq(st, "No USB power") ? "USB off: restart the CIC" :
+                   str_eq(st, "Waiting for the phone on Wi-Fi...") ? "Waiting for the phone on Wi-Fi" :
                    str_eq(st, "Session ended") ? "AA disconnected" : "Unable to start AA");
     g_aa_polling = 0;
     status_line(app);                  /* Disconnect hidden again */
@@ -2236,6 +2300,8 @@ static void status_line(bmw::PluginApp* app) {
         app->updateModel(MODEL_LOGS_ON, g_logs != 0);
         app->updateModel(MODEL_AUTO_ON, file_exists(AAP_AUTO_ON) != 0);
         for (int i = 0; i < 4; ++i) app->updateModel(MODEL_NIGHT_ON + i, i == night);
+        /* The switch shows the mode, so that the press answers at once. Whether
+         * the radio is up is in the status line. */
         app->updateModel(MODEL_WLAN_ON, file_exists(AAP_WLAN) != 0);
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
@@ -2296,8 +2362,6 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
 /* The wireless helper: it owns the dongle, the access point and the Bluetooth link
  * with the phone. It runs beside the session; the flag file tells the session which
  * transport to use. The helper writes its own log, like cicaalive does. */
-static pid_t g_wlan_pid = 0;
-
 static void wlan_stop(void) {
     if (g_wlan_pid > 0) {
         kill(g_wlan_pid, SIGTERM);
@@ -2329,24 +2393,57 @@ static int wlan_start(void) {
             return 0;         /* still running */
         }
     }
-    if (!file_exists(AAP_WLAN_BIN)) return -1;
+    if (!file_exists(AAP_WLAN_BIN)) {
+        alog("Wi-Fi: the helper is not there");
+        return -1;
+    }
     g_wlan_pid = spawnl(P_NOWAIT, AAP_WLAN_BIN, AAP_WLAN_BIN, "run",
                         g_logs ? AAP_LOGDIR "/aawireless.log" : "", (char*)0);
-    if (g_wlan_pid <= 0) { g_wlan_pid = 0; return -1; }
+    if (g_wlan_pid <= 0) {
+        alog("Wi-Fi: the helper did not start");
+        g_wlan_pid = 0;
+        return -1;
+    }
+    alog_val("Wi-Fi: the helper runs (pid)", (int)g_wlan_pid);
     return 0;
+}
+
+/* The page follows the helper: a helper that gave up says why, so that the
+ * reason is on the screen and not only in the log of the helper. */
+static void wlan_ui_refresh(void)
+{
+    bmw::PluginApp *app = g_app;
+    if (!app) return;
+    if (g_wlan_state == AA_WLAN_FAILED && g_wlan_link != 0) {
+        /* The reason is written by the helper: it is copied with a bound, because
+         * the helper may be writing it right now and this is the HMI thread. */
+        char why[80];
+        copy_str(why, g_wlan_link->fail, sizeof why);
+        if (why[0] != 0) {
+            char msg[128];
+            unsigned n = put_str(msg, 0, "Wi-Fi: ");
+            n = put_str(msg, n, why);
+            msg[n] = 0;
+            show_step(app, msg);
+        }
+    }
+    status_line(app);
 }
 
 /* Wi-Fi on/off: the phone talks to the car over the air instead of the cable. */
 static bool onWlan(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
+    alog("Wi-Fi: the button");
     if (file_exists(AAP_WLAN)) {
         wlan_stop();
+        alog("Wi-Fi: off");
     } else {
         if (wlan_start()) { show_step(app, "Wi-Fi: the helper is not there"); return true; }
         {   /* The flag tells the session to take the wireless link. */
             int f = open(AAP_WLAN, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (f >= 0) close(f);
         }
+        alog("Wi-Fi: on");
     }
     status_line(app);
     return true;

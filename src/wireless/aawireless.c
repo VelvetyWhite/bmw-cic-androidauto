@@ -186,6 +186,12 @@ static void wpp_rejected(void *user, int reason)
 {
     (void)user;
     LOGW(TAG, "the phone refused the projection: reason %d", reason);
+    /* The session waits for the phone: it must be told that the phone will
+     * not come, and why. */
+    if (g_link != NULL) {
+        snprintf(g_link->fail, sizeof g_link->fail, "the phone refused the projection (%d)", reason);
+        link_state(AA_WLAN_FAILED);
+    }
 }
 
 /* Reads the RFCOMM channel and feeds the protocol. */
@@ -208,13 +214,16 @@ static void *rfcomm_reader(void *arg)
         }
     }
     LOGI(TAG, "the Bluetooth link with the phone is gone");
-    link_state(AA_WLAN_PHONE_OUT);
+    /* A phone that comes back opens a new channel: the reader of the old one
+     * must not say that the phone is gone. */
+    if (s == g_stream) {
+        link_state(AA_WLAN_PHONE_OUT);
+    }
     return 0;
 }
 
 static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac)
 {
-    (void)user;
     struct aa_wpp_cfg cfg;
     pthread_t reader;
     char bssid[18];
@@ -222,6 +231,12 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
 
     (void)user;
     LOGI(TAG, "the phone opened the Bluetooth channel");
+    /* A phone that comes back opens a new channel: the state of the last one
+     * is of no use any more. */
+    if (g_wpp != NULL) {
+        aa_wpp_destroy(g_wpp);
+        g_wpp = NULL;
+    }
     g_stream = stream;
 
     memset(&cfg, 0, sizeof cfg);
@@ -358,14 +373,15 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
 
-    /* argv[1]: the log file. The plugin gives it when logging is on. */
-    if ((argc > 1) && (argv[1] != NULL) && (argv[1][0] != '\0')) {
-        g_logf = fopen(argv[1], "a");
+    /* The plugin starts the helpers the same way: argv[1] is the command,
+     * argv[2] the log file (it gives it when logging is on). */
+    if ((argc > 2) && (argv[2] != NULL) && (argv[2][0] != '\0')) {
+        g_logf = fopen(argv[2], "a");
         if (g_logf != NULL) {
             wl_log_sink = log_to_file;
         }
         else {
-            LOGW(TAG, "cannot open the log file %s", argv[1]);
+            LOGW(TAG, "cannot open the log file %s", argv[2]);
         }
     }
 

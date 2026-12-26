@@ -16,7 +16,6 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <sys/stat.h>
 
 /* The shared file. It sits in the shm filesystem of the CIC, next to the video
  * and the audio rings. */
@@ -27,8 +26,9 @@
 #define AA_WLAN_RING_SIZE (256u * 1024u)
 
 /* The mode of the shared file. Both processes must reach it, so every user may
- * read and write it. */
-#define AA_WLAN_LINK_MODE (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
+ * read and write it: 0666 (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH|S_IWOTH, written
+ * out so that the plugin, which does not use <sys/stat.h>, can read this header). */
+#define AA_WLAN_LINK_MODE 0666
 
 /* What the helper is doing. The plugin reads it to show the state and to know
  * when the phone is on the line. */

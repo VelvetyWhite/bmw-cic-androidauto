@@ -40,6 +40,11 @@ static void dsess_apply(){}
 static int idle(){return pressure ? 1 : now/2;}
 static int watch(int arm){if(arm==1)++watch_calls;return arm?token:0;}
 static void* dlopen(const char*,int){return &app;}
+/* the Wi-Fi helper of the plugin: the loop below only needs to know that the
+ * state of the helper does not change here */
+static unsigned wlan_helper_state(){return 0;}
+static void wlan_ui_refresh(){}
+static volatile int g_wlan_state_new;
 static void* dlsym(void*,const char* n){return !strcmp(n,"cicaa_watch")?(void*)watch:(void*)idle;}
 """ + s[s.index("#define AA_USB_NODE"):s.index("static volatile int g_ptt_state")] + r"""
 static bool connect_aa(bmw::PluginApp*,int automatic){assert(automatic);++run;g_aa_polling=1;return true;}
