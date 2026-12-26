@@ -547,11 +547,12 @@ static void *rx_thread_main(void *arg)
     return NULL;
 }
 
-static void on_bt_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac)
+static void on_bt_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac,
+                                unsigned channel)
 {
     struct wl_wireless *w = user;
     if (w->cfg.on_rfcomm_ready)
-        w->cfg.on_rfcomm_ready(w->cfg.user, stream, peer_mac);
+        w->cfg.on_rfcomm_ready(w->cfg.user, stream, peer_mac, channel);
 }
 
 static void on_bt_rfcomm_closed(void *user, const char *peer_mac)

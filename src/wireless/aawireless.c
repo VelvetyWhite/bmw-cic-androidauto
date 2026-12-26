@@ -30,9 +30,11 @@
  * between the connections: the phone may come back, and a second session may
  * follow the first one.
  */
+#include "aa_hfp.h"
 #include "aa_wlan_link.h"
 #include "aap_paths.h"
 #include "aa_wpp.h"
+#include "bt_sdp.h"
 #include "bt_stack.h"
 #include "usb_rtl8821cu_qnx.h"
 #include "wl_log.h"
@@ -225,7 +227,8 @@ static void *rfcomm_reader(void *arg)
     return 0;
 }
 
-static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac)
+static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac,
+                           unsigned channel)
 {
     struct aa_wpp_cfg cfg;
     pthread_t reader;
@@ -233,7 +236,20 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
     const uint8_t *raw;
 
     (void)user;
-    LOGI(TAG, "the phone opened the Bluetooth channel");
+    if (channel == BT_SDP_HFP_SERVER_CH) {
+        /* The hands-free profile: the phone asks who the car is, and the
+         * answers tell it. A phone that gets none shows the connection as
+         * failed, and its Android Auto app wants a hands-free connection. */
+        (void)aa_hfp_start(stream);
+        return;
+    }
+    if (channel != BT_SDP_AA_SERVER_CH) {
+        /* Another profile of the phone opened a channel. The projection has its
+         * own: the phone opens it when it is ready. */
+        LOGI(TAG, "the phone opened the Bluetooth channel %u: not the projection", channel);
+        return;
+    }
+    LOGI(TAG, "the phone opened the projection channel");
     /* A phone that comes back opens a new channel: the state of the last one
      * is of no use any more. */
     if (g_wpp != NULL) {
@@ -510,6 +526,9 @@ int main(int argc, char **argv)
     if (g_wpp != NULL) {
         aa_wpp_destroy(g_wpp);
     }
+    /* The answering of the hands-free profile reads from a channel of the
+     * Bluetooth stack: it has to stop before the stack goes. */
+    aa_hfp_stop();
     wl_wireless_stop(g_wl);
     wl_rtl_qnx_close(qnx);
     LOGI(TAG, "the wireless helper ends");

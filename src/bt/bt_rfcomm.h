@@ -1,6 +1,9 @@
 /*
  * Minimal ETSI TS 07.10 / Bluetooth RFCOMM multiplexer with credit-based flow
- * control, exposing a single data channel as struct wl_stream for iAP2.
+ * control, exposing every data channel of the link as its own wl_stream.
+ *
+ * The multiplexer carries more than one channel: the phone opens the hands-free
+ * one and the projection one over the same link, and the order is its own.
  *
  * Supports both initiator (accessory opens RFCOMM to iPhone's iAP2 channel)
  * and responder (iPhone opens RFCOMM to accessory's channel 19).
@@ -16,7 +19,10 @@
 struct bt_rfcomm;
 
 typedef int (*bt_rfcomm_l2cap_tx_fn)(void *user, const uint8_t *frame, size_t len);
-typedef void (*bt_rfcomm_ready_fn)(void *user, struct wl_stream *stream);
+/* The channel is the one the phone asked for: the RFCOMM channel number is the
+ * DLCI without the direction bit (the initiator's frames carry it set). Every
+ * channel of the multiplexer is announced on its own, with its own stream. */
+typedef void (*bt_rfcomm_ready_fn)(void *user, struct wl_stream *stream, unsigned channel);
 typedef void (*bt_rfcomm_closed_fn)(void *user);
 
 struct bt_rfcomm_ops {
@@ -40,9 +46,6 @@ void bt_rfcomm_input(struct bt_rfcomm *rf, const uint8_t *data, size_t len);
 
 /* Notifies RFCOMM that the underlying L2CAP/ACL link dropped (unblocks stream). */
 void bt_rfcomm_link_down(struct bt_rfcomm *rf);
-
-/* Returns the connected wl_stream (valid until bt_rfcomm_destroy). */
-struct wl_stream *bt_rfcomm_stream(struct bt_rfcomm *rf);
 
 /* ETSI TS 07.10 CRC-8 FCS, exposed for unit tests. */
 uint8_t bt_rfcomm_fcs(const uint8_t *data, size_t len);

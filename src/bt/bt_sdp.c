@@ -83,6 +83,14 @@ static size_t elem_read(const uint8_t *p, size_t avail, struct elem *e)
     case 7:
         return 0; /* 32-bit lengths: nothing we exchange needs one */
     default:
+        /* The size index gives the length of the value: 1, 2, 4, 8 or 16 bytes
+         * for the fixed sizes. A UUID uses the same sizes: 16, 32, 64 or 128
+         * bits. The phone's stack accepts only the 16 and 32 bit ones and the
+         * 128 bit one, and refuses a request over any other length, so the
+         * others are not read here either. */
+        if (e->type == 3 && (p[0] & 0x07u) != 1u && (p[0] & 0x07u) != 2u &&
+            (p[0] & 0x07u) != 4u)
+            return 0;
         e->len = e->type == 0 ? 0 : (size_t)1 << (p[0] & 0x07u);
         break;
     }
@@ -96,26 +104,42 @@ static size_t elem_read(const uint8_t *p, size_t avail, struct elem *e)
 
 #define PNP_RECORD_HANDLE 0x00010002u
 #define AA_RECORD_HANDLE 0x00010003u
-#define RECORDS 3
-static const uint32_t HANDLES[RECORDS] = {IAP2_RECORD_HANDLE, PNP_RECORD_HANDLE, AA_RECORD_HANDLE};
+#define HFP_RECORD_HANDLE 0x00010004u
+#define RECORDS 4
+static const uint32_t HANDLES[RECORDS] = {IAP2_RECORD_HANDLE, PNP_RECORD_HANDLE, AA_RECORD_HANDLE,
+                                         HFP_RECORD_HANDLE};
 
 /* Attribute values, each one whole data element. */
 static const uint8_t A_IAP2_CLASS[] = {0x35, 17, 0x1c, 0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa,
                                        0xde, 0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xff};
 static const uint8_t A_IAP2_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x01, 0x00, /* L2CAP */
                                        0x35, 5, 0x19, 0x00, 0x03, 0x08, BT_SDP_IAP2_SERVER_CH};
-/* The Android Auto service class: the 128 bit UUID of the service and the
- * serial port one (0x1101). The head unit that works in the field publishes
- * both, and the phone looks for the pair. */
-static const uint8_t A_AA_CLASS[] = {0x35, 22, 0x19, 16, 0x4d, 0xe1, 0x7a, 0x00, 0x52,
-                                     0xcb, 0x11, 0xe6, 0xbd, 0xf4, 0x08, 0x00, 0x20, 0x0c,
-                                     0x9a, 0x66, 0x19, 0x02, 0x01, 0x11};
-/* The Android Auto service runs over RFCOMM: the L2CAP port is 0x0003. The iAP2
- * service of the CarPlay port uses 0x0001, which is an Apple quirk and does not
- * belong here: a phone that reads this record connects to the port the radio
- * does not listen on, and gives up with "couldn't connect". */
-static const uint8_t A_AA_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x03, 0x00, /* L2CAP, RFCOMM */
+/* The Android Auto service class: the 128 bit UUID of the service, and only
+ * it. The phone's stack compares the UUIDs of a record by their length, and a
+ * 16 bit one beside the 128 bit one makes it lose the record: the serial port
+ * UUID belongs in the profile descriptor list, where the head unit that works
+ * in the field has it. */
+static const uint8_t A_AA_CLASS[] = {0x35, 17, 0x1c, 0x4d, 0xe1, 0x7a, 0x00, 0x52, 0xcb, 0x11,
+                                     0xe6, 0xbd, 0xf4, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66};
+/* The Android Auto service runs over RFCOMM: the protocol descriptor list names
+ * L2CAP and then RFCOMM with the channel. */
+static const uint8_t A_AA_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x01, 0x00, /* L2CAP */
                                      0x35, 5, 0x19, 0x00, 0x03, 0x08, BT_SDP_AA_SERVER_CH};
+/* The hands-free service: the phone pairs it, and the Android Auto app of the
+ * phone watches the state of the profile. A head unit that offers nothing else
+ * is passed over. The head unit is the hands-free side here: the phone is the
+ * audio gateway (0x111f) and the head unit connects to it, so the head unit
+ * publishes the hands-free class (0x111e) with the generic audio one, the way
+ * the phone's own hands-free client does. */
+static const uint8_t A_HFP_CLASS[] = {0x35, 6, 0x19, 0x11, 0x1e, /* Hands-Free */
+                                      0x19, 0x12, 0x03}; /* Generic Audio */
+static const uint8_t A_HFP_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x01, 0x00, /* L2CAP */
+                                      0x35, 5, 0x19, 0x00, 0x03, 0x08, BT_SDP_HFP_SERVER_CH};
+static const uint8_t A_HFP_PROFILE[] = {0x35, 8, 0x35, 6, 0x19, 0x11, 0x1e, 0x09, 0x01, 0x08};
+/* The features of the hands-free side, in the attribute the phone asks for: the
+ * voice recognition, the remote volume and the wide band. */
+static const uint8_t A_HFP_FEATURES[] = {0x09, 0x00, 0x9c};
+static const uint8_t A_HFP_NAME[] = {0x25, 10, 'H', 'a', 'n', 'd', 's', '-', 'F', 'r', 'e', 'e'};
 static const uint8_t A_BROWSE[] = {0x35, 3, 0x19, 0x10, 0x02};
 static const uint8_t A_AVAIL[] = {0x08, 0xff};
 static const uint8_t A_IAP2_PROFILE[] = {0x35, 8, 0x35, 6, 0x19, 0x11, 0x01, 0x09, 0x01, 0x02};
@@ -150,6 +174,11 @@ static const struct attr AA_ATTRS[] = {
     A(0x0001, A_AA_CLASS), A(0x0004, A_AA_PROTO),   A(0x0005, A_BROWSE),
     A(0x0008, A_AVAIL),    A(0x0009, A_AA_PROFILE), A(0x0100, A_AA_NAME),
 };
+static const struct attr HFP_ATTRS[] = {
+    A(0x0001, A_HFP_CLASS), A(0x0004, A_HFP_PROTO),   A(0x0005, A_BROWSE),
+    A(0x0008, A_AVAIL),    A(0x0009, A_HFP_PROFILE), A(0x0100, A_HFP_NAME),
+    A(0x0311, A_HFP_FEATURES),
+};
 
 /* Is attribute id in the request's AttributeIDList (uint16 ids and uint32 ranges)? */
 static int attr_wanted(const struct elem *ids, uint16_t id)
@@ -169,11 +198,12 @@ static int attr_wanted(const struct elem *ids, uint16_t id)
 /* The wanted attributes of record r as one sequence. All records are under 256 bytes. */
 static size_t build_record(int r, const struct elem *ids, uint8_t *out)
 {
-    static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS};
+    static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
     static const size_t COUNTS[RECORDS] = {
         sizeof(IAP2_ATTRS) / sizeof(IAP2_ATTRS[0]),
         sizeof(PNP_ATTRS) / sizeof(PNP_ATTRS[0]),
         sizeof(AA_ATTRS) / sizeof(AA_ATTRS[0]),
+        sizeof(HFP_ATTRS) / sizeof(HFP_ATTRS[0]),
     };
     const struct attr *a = TABLES[r];
     size_t n = COUNTS[r];
@@ -197,40 +227,169 @@ static size_t build_record(int r, const struct elem *ids, uint8_t *out)
     return o;
 }
 
+/* A record matches a search pattern when it contains every UUID of it. The
+ * phone looks for a UUID anywhere in the record, the sequences included, so the
+ * search descends into them. The UUIDs are compared in their 128 bit form, the
+ * way the phone's stack does it: a 16 or 32 bit UUID is the base UUID with the
+ * value in the first bytes. */
+
+/* The Bluetooth base UUID: 00000000-0000-1000-8000-00805f9b34fb. */
+static const uint8_t BASE_UUID[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                                       0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb};
+
+/* The 128 bit form of a UUID of 2, 4 or 16 bytes. Any other length is not a
+ * UUID at all, and the phone's stack refuses the request over it. The 16 and
+ * 32 bit UUIDs are the base one with the value in the first bytes, the way the
+ * phone's stack builds them. */
+static int uuid_expand(uint8_t *out, const uint8_t *uuid, size_t len)
+{
+    int ok = 0;
+
+    memcpy(out, BASE_UUID, 16);
+    if (len == 2u) {
+        out[2] = uuid[0];
+        out[3] = uuid[1];
+        ok = 1;
+    } else if (len == 4u) {
+        memcpy(out, uuid, 4);
+        ok = 1;
+    } else if (len == 16u) {
+        memcpy(out, uuid, 16);
+        ok = 1;
+    } else {
+        ok = 0; /* not a UUID the phone's stack would accept */
+    }
+    return ok;
+}
+
+/* Does the range of elements hold this UUID? The walk goes into the nested
+ * sequences, the way the phone's stack does it, but it does not call itself:
+ * the ranges to look at are kept in a stack of their own. */
+#define UUID_SCAN_MAX_DEPTH 3
+
+static int scan_uuid(const uint8_t *p, size_t len, const uint8_t *want)
+{
+    struct range {
+        const uint8_t *p;
+        size_t len;
+        size_t off;
+        int depth;
+    } stack[UUID_SCAN_MAX_DEPTH + 1];
+    int top = 0;
+    int found = 0;
+
+    stack[0].p = p;
+    stack[0].len = len;
+    stack[0].off = 0;
+    stack[0].depth = 0;
+
+    while ((top >= 0) && (found == 0)) {
+        struct range *r = &stack[top];
+        size_t n;
+        struct elem e;
+        int descended = 0;
+
+        while ((r->off < r->len) && (descended == 0) && (found == 0)) {
+            n = elem_read(r->p + r->off, r->len - r->off, &e);
+            if (n == 0) {
+                break;
+            }
+            r->off += n;
+            if (e.type == 3) { /* a UUID */
+                uint8_t c[16];
+                if ((uuid_expand(c, e.data, e.len) != 0) && (memcmp(c, want, 16) == 0)) {
+                    found = 1;
+                }
+            } else if ((e.type == 6) && (r->depth < UUID_SCAN_MAX_DEPTH)) { /* a sequence */
+                stack[top + 1].p = e.data;
+                stack[top + 1].len = e.len;
+                stack[top + 1].off = 0;
+                stack[top + 1].depth = r->depth + 1;
+                top++;
+                descended = 1;
+            }
+        }
+        if (descended == 0) {
+            top--; /* this range is done: back to the one that holds it */
+        }
+    }
+    return found;
+}
+
+/* Does the record carry this UUID? */
+static int record_has_uuid(int r, const uint8_t *want)
+{
+    static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
+    static const size_t COUNTS[RECORDS] = {
+        sizeof(IAP2_ATTRS) / sizeof(IAP2_ATTRS[0]),
+        sizeof(PNP_ATTRS) / sizeof(PNP_ATTRS[0]),
+        sizeof(AA_ATTRS) / sizeof(AA_ATTRS[0]),
+        sizeof(HFP_ATTRS) / sizeof(HFP_ATTRS[0]),
+    };
+    int found = 0;
+    size_t i = 0;
+
+    while ((i < COUNTS[r]) && (found == 0)) {
+        if (scan_uuid(TABLES[r][i].val, TABLES[r][i].len, want) != 0) {
+            found = 1;
+        }
+        i++;
+    }
+    return found;
+}
+
+/* The pattern of a search is a list of UUIDs. The phone's stack accepts only
+ * the 2, 4 and 16 byte ones, and refuses the whole request over any other
+ * length; elem_read does the same, so a pattern we cannot read comes back
+ * short. Ours refuses the request as well, so that a phone which asks with a
+ * UUID we cannot read is told the request was wrong, and does not take an
+ * empty answer for "there is no such service". */
+static int pattern_ok(const struct elem *pattern)
+{
+    size_t o = 0, n;
+    struct elem e;
+    int ok = 1;
+
+    while ((ok != 0) && (o < pattern->len)) {
+        n = elem_read(pattern->data + o, pattern->len - o, &e);
+        if (n == 0) {
+            ok = 0; /* an element the phone's stack would refuse */
+        } else {
+            o += n;
+            if (e.type != 3) {
+                ok = 0; /* only a UUID can be in a pattern */
+            }
+        }
+    }
+    return ok;
+}
+
 /* A record matches a search pattern when it contains every UUID of it. */
 static int record_matches(int r, const struct elem *pattern)
 {
-    static const uint8_t base[12] = {0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb};
-    size_t o = 0, n;
+    size_t o = 0;
     int uuids = 0;
-    struct elem e;
-    while ((n = elem_read(pattern->data + o, pattern->len - o, &e)) != 0) {
-        uint32_t u = 0;
-        int is_short = 1, ok;
+    int matched = 1;
+
+    while (matched != 0) {
+        struct elem e;
+        size_t n = elem_read(pattern->data + o, pattern->len - o, &e);
+        if (n == 0) {
+            break;
+        }
         o += n;
-        if (e.type != 3)
-            return 0;
-        if (e.len == 2)
-            u = get_be16(e.data);
-        else if (e.len == 4)
-            u = ((uint32_t)get_be16(e.data) << 16) | get_be16(e.data + 2);
-        else if (e.len == 16 && memcmp(e.data + 4, base, 12) == 0)
-            u = ((uint32_t)get_be16(e.data) << 16) | get_be16(e.data + 2);
-        else
-            is_short = 0;
-        if (r == 0)
-            ok = is_short ? (u == 0x0100 || u == 0x0003 || u == 0x1101 || u == 0x1002)
-                          : (e.len == 16 && memcmp(e.data, BT_UUID_IAP2_ACCESSORY, 16) == 0);
-        else if (r == 1)
-            ok = is_short && (u == 0x1200 || u == 0x1002);
-        else /* the Android Auto record */
-            ok = is_short ? (u == 0x4de17a00u || u == 0x0100 || u == 0x0003 || u == 0x1101 || u == 0x1002)
-                          : (e.len == 16 && memcmp(e.data, BT_UUID_AA_ACCESSORY, 16) == 0);
-        if (!ok)
-            return 0;
-        uuids++;
+        matched = 0;
+        if (e.type == 3) { /* only a UUID can be in a pattern */
+            uint8_t want[16];
+            if ((uuid_expand(want, e.data, e.len) != 0) && (record_has_uuid(r, want) != 0)) {
+                matched = 1;
+            }
+        }
+        if (matched != 0) {
+            uuids++;
+        }
     }
-    return uuids > 0;
+    return (matched != 0) && (uuids > 0);
 }
 
 static size_t sdp_error(uint8_t *out, uint16_t tid, uint16_t code)
@@ -273,6 +432,8 @@ size_t bt_sdp_server_handle(const uint8_t *req, size_t req_len, uint8_t *out, si
     } else {
         if (!(n = elem_read(p, plen, &pattern)) || pattern.type != 6)
             return sdp_error(out, tid, 0x0003);
+        if (!pattern_ok(&pattern))
+            return sdp_error(out, tid, 0x0003); /* a UUID the phone's stack refuses */
         o = n;
     }
     if (o + 2 > plen)
@@ -337,6 +498,42 @@ size_t bt_sdp_server_handle(const uint8_t *req, size_t req_len, uint8_t *out, si
     } else {
         out[o++] = 0;
     }
+    put_be16(out + 3, (uint16_t)(o - 5));
+    return o;
+}
+
+/* Asks a peer for the RFCOMM channel of one of its services: the head unit
+ * does it with the hands-free service of the phone, so that the phone notices
+ * that the head unit is there. */
+size_t bt_sdp_client_build_u16_req(uint16_t tid, uint8_t *out, size_t out_cap, uint16_t uuid)
+{
+    size_t o = 5;
+    if (!out || out_cap < 40)
+        return 0;
+
+    /* ServiceSearchPattern: DES { UUID16(uuid) } */
+    out[o++] = 0x35;
+    out[o++] = 3;
+    out[o++] = 0x19;
+    put_be16(out + o, uuid);
+    o += 2;
+
+    /* MaximumAttributeByteCount */
+    put_be16(out + o, 512);
+    o += 2;
+
+    /* AttributeIDList: DES { uint16 0x0004 (ProtocolDescriptorList) } */
+    out[o++] = 0x35;
+    out[o++] = 3;
+    out[o++] = 0x09;
+    put_be16(out + o, 0x0004);
+    o += 2;
+
+    /* ContinuationState = 0 */
+    out[o++] = 0;
+
+    out[0] = SDP_SERVICE_SEARCH_ATTR_REQ;
+    put_be16(out + 1, tid);
     put_be16(out + 3, (uint16_t)(o - 5));
     return o;
 }

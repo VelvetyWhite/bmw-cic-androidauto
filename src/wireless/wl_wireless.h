@@ -28,7 +28,8 @@ struct wl_wireless_cfg {
     uint8_t bw_mhz;             /* 0 -> 40 MHz */
 
     /* The phone opened the RFCOMM channel of the accessory service. */
-    void (*on_rfcomm_ready)(void *user, struct wl_stream *stream, const char *peer_mac);
+    void (*on_rfcomm_ready)(void *user, struct wl_stream *stream, const char *peer_mac,
+                            unsigned channel);
     void (*on_rfcomm_closed)(void *user, const char *peer_mac);
     /* The phone joined the access point (it passed the WPA2 handshake). */
     void (*on_sta_authorized)(void *user, const uint8_t sta_mac[6]);

@@ -26,6 +26,7 @@
 #define HCI_OP_CREATE_CONN 0x0405u
 #define HCI_OP_DISCONNECT 0x0406u
 #define HCI_OP_ACCEPT_CONN 0x0409u
+#define HCI_OP_REJECT_CONN 0x040au
 #define HCI_OP_LINK_KEY_REPLY 0x040bu
 #define HCI_OP_LINK_KEY_NEG_REPLY 0x040cu
 #define HCI_OP_AUTH_REQUESTED 0x0411u
@@ -61,10 +62,12 @@
 #define HCI_EVT_USER_CFM_REQ 0x33u
 #define HCI_EVT_SSP_COMPLETE 0x36u
 
-/* The phone opens iAP2 itself after pairing, or we do: this long after the link is encrypted, then again. */
-#define IAP2_OPEN_AFTER_MS 3000
-#define IAP2_OPEN_AGAIN_MS 5000
-#define IAP2_OPEN_TRIES 4
+/* The phone opens the projection itself after pairing, or we do: this long after
+ * the link is encrypted, then again.  What we do is connect to the hands-free
+ * service of the phone: that is what makes the phone notice the head unit. */
+#define POKE_AFTER_MS 3000
+#define POKE_AGAIN_MS 5000
+#define POKE_TRIES 4
 #define PAGE_AGAIN_MS 4000      /* a call that failed is made again: the first PAGE_OFTEN times after this, then */
 #define PAGE_SELDOM_MS 30000    /* after this. The phone may be away, or still hold a link that we lost. */
 #define PAGE_OFTEN 8
@@ -115,10 +118,11 @@ struct bt_stack {
     struct bt_rfcomm *rfcomm;
     uint16_t sdp_cid;
     uint16_t rfcomm_cid;
+    uint8_t rfcomm_channel;   /* the RFCOMM channel the phone opened */
     uint16_t sdp_tid;
     int target_rfcomm_ch;
-    int64_t iap2_open_at; /* when to look for the phone's iAP2 service ourselves, 0: not */
-    int iap2_open_tries;
+    int64_t poke_at; /* when to look for the phone's hands-free service, 0: not */
+    int poke_tries;
     int64_t page_at; /* when to call the phone again, 0: not */
     int page_fails, page_force;
 
@@ -402,13 +406,14 @@ static void rfcomm_drop(struct bt_stack *bt)
     bt->rfcomm_handed_out = 0;
 }
 
-static void on_rfcomm_ready(void *user, struct wl_stream *stream)
+static void on_rfcomm_ready(void *user, struct wl_stream *stream, unsigned channel)
 {
     struct bt_stack *bt = user;
     bt->rfcomm_handed_out = 1;
-    bt->iap2_open_at = 0;
+    bt->poke_at = 0;
+    bt->rfcomm_channel = (uint8_t)channel;
     if (bt->cfg.on_rfcomm_ready)
-        bt->cfg.on_rfcomm_ready(bt->cfg.user, stream, bt->peer_mac);
+        bt->cfg.on_rfcomm_ready(bt->cfg.user, stream, bt->peer_mac, channel);
 }
 
 static void on_rfcomm_closed(void *user)
@@ -424,9 +429,11 @@ static void on_l2cap_open(void *user, uint16_t lcid, uint16_t psm, int initiator
     if (psm == BT_L2CAP_PSM_SDP && initiator) {
         uint8_t req[64];
         bt->sdp_cid = lcid;
-        size_t n = bt_sdp_client_build_iap2_req(++bt->sdp_tid, req, sizeof(req));
+        /* The phone's hands-free service: connecting to it is what makes the
+         * phone notice that the head unit is there. */
+        size_t n = bt_sdp_client_build_u16_req(++bt->sdp_tid, req, sizeof(req), BT_UUID_HFP_AG);
         if (n > 0) {
-            LOGI(TAG, "querying iPhone SDP for iAP2 RFCOMM channel");
+            LOGI(TAG, "asking the phone for its hands-free service");
             (void)bt_l2cap_send(bt->l2cap, lcid, req, n);
         }
     } else if (psm == BT_L2CAP_PSM_RFCOMM) {
@@ -436,7 +443,7 @@ static void on_l2cap_open(void *user, uint16_t lcid, uint16_t psm, int initiator
         rops.on_closed = on_rfcomm_closed;
         rops.user = bt;
         rfcomm_drop(bt);
-        bt->iap2_open_at = 0;
+        bt->poke_at = 0;
         bt->rfcomm_cid = lcid;
         bt->rfcomm = bt_rfcomm_create(initiator, &rops);
         if (bt->rfcomm && initiator && bt->target_rfcomm_ch > 0) {
@@ -450,26 +457,41 @@ static void on_l2cap_data(void *user, uint16_t lcid, uint16_t psm, const uint8_t
 {
     struct bt_stack *bt = user;
     if (psm == BT_L2CAP_PSM_SDP) {
-        if (lcid == bt->sdp_cid && len > 0 && data[0] == 0x07u) {
+        uint8_t pdu = len > 0 ? data[0] : 0u;
+        if (lcid == bt->sdp_cid && pdu == 0x07u) {
             int ch = bt_sdp_client_parse_rfcomm_ch(data, len);
-            LOGI(TAG, "SDP client found iPhone iAP2 RFCOMM channel=%d", ch);
+            LOGI(TAG, "the phone's hands-free service is on the RFCOMM channel %d", ch);
             bt_l2cap_disconnect(bt->l2cap, lcid);
             bt->sdp_cid = 0;
             if (ch > 0 && !bt->rfcomm) { /* unless the phone opened its own meanwhile */
                 bt->target_rfcomm_ch = ch;
                 (void)bt_l2cap_connect(bt->l2cap, BT_L2CAP_PSM_RFCOMM);
             }
-        } else {
-            uint8_t rsp[672];
-            size_t rlen = bt_sdp_server_handle(data, len, rsp, sizeof(rsp));
-            char hex[3 * 40 + 1] = "";
-            for (size_t i = 0; i < len && i < 40; i++)
-                snprintf(hex + 3 * i, 4, "%02x ", data[i]);
-            LOGI(TAG, "SDP request (%u bytes): %s-> answer 0x%02x, %u bytes", (unsigned)len, hex,
-                 rlen ? rsp[0] : 0, (unsigned)rlen);
-            if (rlen > 0)
-                (void)bt_l2cap_send(bt->l2cap, lcid, rsp, rlen);
+            return;
         }
+        if (lcid == bt->sdp_cid && pdu == 0x01u) {
+            /* The phone refused our question. Answering an answer would only
+             * start a talk, and the phone would answer that one too. */
+            LOGW(TAG, "the phone refused our question for its hands-free service");
+            bt_l2cap_disconnect(bt->l2cap, lcid);
+            bt->sdp_cid = 0;
+            return;
+        }
+        /* Only a request is answered. A response belongs to a question of ours
+         * and must never be answered again. */
+        if (pdu != 0x02u && pdu != 0x04u && pdu != 0x06u) {
+            LOGW(TAG, "SDP answer from the phone (0x%02x), not answered", pdu);
+            return;
+        }
+        uint8_t rsp[672];
+        size_t rlen = bt_sdp_server_handle(data, len, rsp, sizeof(rsp));
+        char hex[3 * 40 + 1] = "";
+        for (size_t i = 0; i < len && i < 40; i++)
+            snprintf(hex + 3 * i, 4, "%02x ", data[i]);
+        LOGI(TAG, "SDP request (%u bytes): %s-> answer 0x%02x, %u bytes", (unsigned)len, hex,
+             rlen ? rsp[0] : 0, (unsigned)rlen);
+        if (rlen > 0)
+            (void)bt_l2cap_send(bt->l2cap, lcid, rsp, rlen);
     } else if (psm == BT_L2CAP_PSM_RFCOMM && bt->rfcomm) {
         bt_rfcomm_input(bt->rfcomm, data, len);
     }
@@ -499,8 +521,8 @@ static void reset_link_state(struct bt_stack *bt)
     bt->sdp_cid = 0;
     bt->rfcomm_cid = 0;
     bt->target_rfcomm_ch = 0;
-    bt->iap2_open_at = 0;
-    bt->iap2_open_tries = 0;
+    bt->poke_at = 0;
+    bt->poke_tries = 0;
     bt->reass_len = 0;
     bt->reass_need = 0;
     rfcomm_drop(bt);
@@ -545,9 +567,23 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         memcpy(p_le, p, 6);
         LOGI(TAG, "incoming BT connection (link_type=%u)", (unsigned)p[9]);
         bt->outgoing = 0; /* also when our own call is on its way: this one comes first */
-        uint8_t reply[7];
+        if (p[9] == 1u) {
+            /* An audio connection (SCO): the sound of the car goes over the
+             * network, not over Bluetooth, so the request is refused. Left
+             * unanswered, the phone asks again and again. */
+            uint8_t reject[6];
+            memcpy(reject, p_le, 6);
+            (void)hci_send_cmd(bt, HCI_OP_REJECT_CONN, reject, sizeof(reject));
+            return;
+        }
+        /* The command takes the address and three parameters: the role, the
+         * kind of link and the encryption. Left out, the controller reads the
+         * missing ones as rubbish and refuses the connection. */
+        uint8_t reply[9];
         memcpy(reply, p_le, 6);
         reply[6] = 0x01; /* remain peripheral */
+        reply[7] = 0x00; /* a data link */
+        reply[8] = 0x00; /* not encrypted yet: the key comes later */
         (void)hci_send_cmd(bt, HCI_OP_ACCEPT_CONN, reply, sizeof(reply));
     } else if (code == HCI_EVT_CONN_COMPLETE && plen >= 11) {
         uint8_t status = p[0];
@@ -612,8 +648,8 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         uint16_t handle = le16(p + 1) & 0x0fffu;
         if (status == 0 && p[3] != 0 && bt->connected && handle == bt->acl_handle && bt->l2cap) {
             LOGI(TAG, "BT link encrypted (handle=0x%04x)", (unsigned)handle);
-            if (!bt->rfcomm) /* our own connection: now; the phone's: it may open iAP2 itself first */
-                bt->iap2_open_at = mono_ms() + (bt->outgoing ? 0 : IAP2_OPEN_AFTER_MS);
+            if (!bt->rfcomm) /* our own connection: now; the phone's: it may open its own */
+                bt->poke_at = mono_ms() + (bt->outgoing ? 0 : POKE_AFTER_MS);
         } else {
             LOGW(TAG, "BT encryption change: status=0x%02x on=%u", (unsigned)status, (unsigned)p[3]);
         }
@@ -722,18 +758,19 @@ static void handle_acl_rx(struct bt_stack *bt, const uint8_t *pkt, size_t len)
     }
 }
 
-/* Opens iAP2 from our side when it is time: the phone's SDP is asked for its channel (on_l2cap_data goes on). */
-static void iap2_open_tick(struct bt_stack *bt)
+/* Connects to the hands-free service of the phone when it is time: the phone's
+ * SDP is asked for its channel (on_l2cap_data goes on). */
+static void poke_tick(struct bt_stack *bt)
 {
     int64_t now = mono_ms();
-    if (!bt->iap2_open_at || now < bt->iap2_open_at || !bt->connected || !bt->l2cap || bt->rfcomm)
+    if (!bt->poke_at || now < bt->poke_at || !bt->connected || !bt->l2cap || bt->rfcomm)
         return;
-    if (++bt->iap2_open_tries > IAP2_OPEN_TRIES) {
-        LOGW(TAG, "the phone's iAP2 service did not open in %d tries", IAP2_OPEN_TRIES);
-        bt->iap2_open_at = 0;
+    if (++bt->poke_tries > POKE_TRIES) {
+        LOGW(TAG, "the phone's hands-free service did not open in %d tries", POKE_TRIES);
+        bt->poke_at = 0;
         return;
     }
-    bt->iap2_open_at = now + IAP2_OPEN_AGAIN_MS;
+    bt->poke_at = now + POKE_AGAIN_MS;
     (void)bt_l2cap_connect(bt->l2cap, BT_L2CAP_PSM_SDP);
 }
 
@@ -750,7 +787,7 @@ static void *evt_thread_main(void *arg)
         pthread_mutex_lock(&bt->link_lock);
         if (n > 0)
             handle_hci_event(bt, buf, (size_t)n);
-        iap2_open_tick(bt);
+        poke_tick(bt);
         if (bt->page_at && !bt->stop && mono_ms() >= bt->page_at) {
             bt->page_at = 0;
             (void)bt_stack_page_bonded(bt, bt->page_force);

@@ -26,7 +26,13 @@
 
 #define RF_MAX_MTU 660u
 #define RF_INIT_CREDITS 7u /* PN has 3 bits for them: 8 would reach the phone as none */
-#define RF_RX_BUF_SZ 16384u
+#define RF_RX_BUF_SZ 8192u
+
+/* The multiplexer carries more than one data channel. The phone opens the
+ * hands-free one and the projection one over the same link, and in whichever
+ * order it feels like it: each of them is a channel of its own, and the one
+ * that comes second must not take the place of the first. */
+#define RF_MAX_CHANS 4
 
 /* Reversed CRC-8 table (polynomial 0xE0 = x^8 + x^2 + x + 1). */
 static const uint8_t FCS_TAB[256] = {
@@ -56,28 +62,43 @@ uint8_t bt_rfcomm_fcs(const uint8_t *data, size_t len)
     return (uint8_t)(0xffu - fcs);
 }
 
-struct bt_rfcomm {
+struct bt_rfcomm;
+
+/* One data channel of the multiplexer: its own DLCI, its own stream and its
+ * own flow control. The credits of a channel are the credits of that channel:
+ * the phone counts them per channel too. The stream comes first, so that the
+ * pointer the reader holds is the pointer of the channel. */
+struct rf_chan {
     struct wl_stream stream;
-    struct bt_rfcomm_ops ops;
-    int initiator;
-    uint8_t data_dlci;
+    struct bt_rfcomm *rf;
+    uint8_t dlci;
     uint16_t mtu;
-    int credit_flow;
-    int mux_up;
-    int data_up;
+    int used;   /* the slot holds a channel */
+    int taken;  /* the channel was handed out: someone may be reading it */
+    int open;   /* the channel is up */
+    int closed; /* the channel is gone */
     int msc_sent;
     int msc_rx;
     int ready_notified;
-
-    pthread_mutex_t lock;
-    pthread_cond_t rx_cond;
-    pthread_cond_t tx_cond;
-    int closed;
-    int tx_credits;      /* credits granted by remote for our TX */
-    int rx_credits_held; /* frames we can grant back to remote */
-
+    int credit_flow;
+    int tx_credits;      /* credits granted by the peer for our TX */
+    int rx_credits_held; /* frames we can grant back to the peer */
     uint8_t rx_ring[RF_RX_BUF_SZ];
     size_t rx_head, rx_tail, rx_len;
+    pthread_cond_t rx_cond;
+    pthread_cond_t tx_cond;
+};
+
+struct bt_rfcomm {
+    struct bt_rfcomm_ops ops;
+    int initiator;
+    uint16_t mtu; /* the frame size we propose */
+    int mux_up;
+    uint8_t out_dlci; /* the channel we open ourselves, 0: none */
+    struct rf_chan chans[RF_MAX_CHANS];
+
+    pthread_mutex_t lock;
+    int closed;
 };
 
 static int send_frame(struct bt_rfcomm *rf, uint8_t dlci, int cr, uint8_t ctrl, int has_credits,
@@ -120,15 +141,16 @@ static int send_mcc(struct bt_rfcomm *rf, uint8_t type, int cr_mcc, const uint8_
     return send_frame(rf, 0, rf->initiator, RF_UIH, 0, 0, mcc, vlen + 2);
 }
 
-static void send_pn_cmd(struct bt_rfcomm *rf, uint8_t dlci)
+static void send_pn_cmd(struct rf_chan *ch)
 {
+    struct bt_rfcomm *rf = ch->rf;
     uint8_t pn[8];
-    pn[0] = dlci & 0x3fu;
+    pn[0] = ch->dlci & 0x3fu;
     pn[1] = 0xf0u; /* I-frames (0) + credit flow control request (0xF0) */
     pn[2] = 0;     /* priority */
     pn[3] = 0;     /* T1 */
-    pn[4] = (uint8_t)(rf->mtu & 0xffu);
-    pn[5] = (uint8_t)(rf->mtu >> 8);
+    pn[4] = (uint8_t)(ch->mtu & 0xffu);
+    pn[5] = (uint8_t)(ch->mtu >> 8);
     pn[6] = 0; /* N2 */
     pn[7] = (uint8_t)RF_INIT_CREDITS;
     (void)send_mcc(rf, MCC_PN, 1, pn, sizeof(pn));
@@ -142,20 +164,86 @@ static void send_msc(struct bt_rfcomm *rf, uint8_t dlci, int is_cmd)
     (void)send_mcc(rf, MCC_MSC, is_cmd, msc, sizeof(msc));
 }
 
-static void maybe_notify_ready(struct bt_rfcomm *rf)
+/* ---- the channels of the multiplexer ---- */
+
+/* The channel of that DLCI, if it is there and still up. */
+static struct rf_chan *chan_find(struct bt_rfcomm *rf, uint8_t dlci)
 {
-    int notify = 0;
+    struct rf_chan *found = NULL;
+    for (int i = 0; i < RF_MAX_CHANS; i++) {
+        if (rf->chans[i].used && !rf->chans[i].closed && (rf->chans[i].dlci == dlci)) {
+            found = &rf->chans[i];
+            break;
+        }
+    }
+    return found;
+}
+
+/* The channel of that DLCI: the one that is there, or a new one. A slot that
+ * was handed out is never taken back: its reader may still be in it. */
+static struct rf_chan *chan_get(struct bt_rfcomm *rf, uint8_t dlci)
+{
+    struct rf_chan *ch = chan_find(rf, dlci);
+    if (ch != NULL)
+        return ch;
+    for (int i = 0; i < RF_MAX_CHANS; i++) {
+        ch = &rf->chans[i];
+        if (ch->used && (!ch->closed || ch->taken))
+            continue;
+        ch->used = 1;
+        ch->taken = 0;
+        ch->dlci = dlci;
+        ch->mtu = rf->mtu;
+        ch->open = 0;
+        ch->closed = 0;
+        ch->msc_sent = 0;
+        ch->msc_rx = 0;
+        ch->ready_notified = 0;
+        ch->credit_flow = 0;
+        ch->tx_credits = 0;
+        ch->rx_credits_held = 0;
+        ch->rx_head = 0;
+        ch->rx_tail = 0;
+        ch->rx_len = 0;
+        return ch;
+    }
+    return NULL;
+}
+
+/* The channel is gone: whoever reads it must learn so. */
+static void chan_close(struct rf_chan *ch)
+{
+    struct bt_rfcomm *rf = ch->rf;
     pthread_mutex_lock(&rf->lock);
-    if (rf->data_up && rf->msc_sent && rf->msc_rx && !rf->ready_notified && !rf->closed) {
-        rf->ready_notified = 1;
+    ch->open = 0;
+    ch->closed = 1;
+    pthread_cond_broadcast(&ch->rx_cond);
+    pthread_cond_broadcast(&ch->tx_cond);
+    pthread_mutex_unlock(&rf->lock);
+}
+
+/* The channel is up and both sides have said so: it can be handed out. Every
+ * channel of the multiplexer is announced on its own. */
+static void maybe_notify_ready(struct rf_chan *ch)
+{
+    struct bt_rfcomm *rf = ch->rf;
+    int notify = 0;
+    uint16_t mtu = 0;
+    int credits = 0;
+    pthread_mutex_lock(&rf->lock);
+    if (ch->open && ch->msc_sent && ch->msc_rx && !ch->ready_notified && !rf->closed) {
+        ch->ready_notified = 1;
+        ch->taken = 1;
+        mtu = ch->mtu;
+        credits = ch->tx_credits;
         notify = 1;
     }
     pthread_mutex_unlock(&rf->lock);
     if (notify) {
-        LOGI(TAG, "RFCOMM channel ready (dlci=%u mtu=%u credits=%d)", (unsigned)rf->data_dlci,
-             (unsigned)rf->mtu, rf->tx_credits);
+        LOGI(TAG, "RFCOMM channel ready (dlci=%u mtu=%u credits=%d)", (unsigned)ch->dlci,
+             (unsigned)mtu, credits);
         if (rf->ops.on_ready)
-            rf->ops.on_ready(rf->ops.user, &rf->stream);
+            rf->ops.on_ready(rf->ops.user, &ch->stream, (unsigned)ch->dlci >> 1);
     }
 }
 
@@ -173,50 +261,54 @@ static void handle_mcc(struct bt_rfcomm *rf, const uint8_t *data, size_t len)
     if (type == MCC_PN && vlen >= 8) {
         uint8_t dlci = val[0] & 0x3fu;
         uint16_t peer_mtu = (uint16_t)(val[4] | ((uint16_t)val[5] << 8));
-        if (peer_mtu >= 23 && peer_mtu < rf->mtu)
-            rf->mtu = peer_mtu;
+        /* The parameters belong to the channel they are about: the phone asks
+         * for them before it opens it. */
+        struct rf_chan *ch = chan_get(rf, dlci);
+        if (ch == NULL) {
+            LOGW(TAG, "no room for the RFCOMM channel %u", (unsigned)(dlci >> 1));
+            return;
+        }
+        if (peer_mtu >= 23 && peer_mtu < ch->mtu)
+            ch->mtu = peer_mtu;
         if (is_cmd) {
             uint8_t rsp[8];
             memcpy(rsp, val, 8);
             if ((val[1] & 0xf0u) == 0xf0u) {
                 rsp[1] = 0xe0u; /* credit flow granted */
-                rf->credit_flow = 1;
-                pthread_mutex_lock(&rf->lock);
-                rf->tx_credits = val[7];
-                pthread_mutex_unlock(&rf->lock);
+                ch->credit_flow = 1;
+                ch->tx_credits = val[7];
                 rsp[7] = (uint8_t)RF_INIT_CREDITS;
             } else {
                 rsp[1] = 0;
                 rsp[7] = 0;
             }
-            rsp[4] = (uint8_t)(rf->mtu & 0xffu);
-            rsp[5] = (uint8_t)(rf->mtu >> 8);
-            rf->data_dlci = dlci;
+            rsp[4] = (uint8_t)(ch->mtu & 0xffu);
+            rsp[5] = (uint8_t)(ch->mtu >> 8);
             (void)send_mcc(rf, MCC_PN, 0, rsp, sizeof(rsp));
         } else {
-            /* PN response to our PN command: now send SABM on data DLCI. */
+            /* PN response to our PN command: now send SABM on that channel. */
             if ((val[1] & 0xf0u) == 0xe0u) {
-                rf->credit_flow = 1;
-                pthread_mutex_lock(&rf->lock);
-                rf->tx_credits = val[7];
-                pthread_mutex_unlock(&rf->lock);
+                ch->credit_flow = 1;
+                ch->tx_credits = val[7];
             }
             (void)send_frame(rf, dlci, rf->initiator, RF_SABM | RF_PF, 0, 0, NULL, 0);
         }
     } else if (type == MCC_MSC && vlen >= 2) {
         uint8_t dlci = val[0] >> 2;
+        struct rf_chan *ch = chan_find(rf, dlci);
         if (is_cmd) {
             /* Echo MSC response. */
             (void)send_mcc(rf, MCC_MSC, 0, val, vlen);
-            rf->msc_rx = 1;
-            if (!rf->msc_sent && dlci == rf->data_dlci) {
-                rf->msc_sent = 1;
-                send_msc(rf, dlci, 1);
+            if (ch != NULL) {
+                ch->msc_rx = 1;
+                if (!ch->msc_sent) {
+                    ch->msc_sent = 1;
+                    send_msc(rf, dlci, 1);
+                }
             }
-            maybe_notify_ready(rf);
-        } else {
-            maybe_notify_ready(rf);
         }
+        if (ch != NULL)
+            maybe_notify_ready(ch);
     } else if (type == MCC_RPN && is_cmd) {
         /* Echo RPN response with defaults. */
         (void)send_mcc(rf, MCC_RPN, 0, val, vlen);
@@ -228,6 +320,8 @@ static void handle_mcc(struct bt_rfcomm *rf, const uint8_t *data, size_t len)
 
 void bt_rfcomm_input(struct bt_rfcomm *rf, const uint8_t *data, size_t len)
 {
+    struct rf_chan *fch;
+    int credit_flow;
     if (!rf || !data || len < 4)
         return;
     uint8_t addr = data[0];
@@ -246,7 +340,12 @@ void bt_rfcomm_input(struct bt_rfcomm *rf, const uint8_t *data, size_t len)
         plen = (size_t)(data[2] >> 1) | ((size_t)data[3] << 7);
         hdr_len = 4;
     }
-    size_t extra_credit = (ftype == RF_UIH && pf && dlci != 0 && rf->credit_flow) ? 1u : 0u;
+    /* The credit byte rides along a frame only when the channel it belongs to
+     * uses the credit-based flow control: that is a thing of the channel, not
+     * of the whole link. */
+    fch = (dlci != 0) ? chan_find(rf, dlci) : NULL;
+    credit_flow = (fch != NULL) ? fch->credit_flow : 0;
+    size_t extra_credit = (ftype == RF_UIH && pf && dlci != 0 && credit_flow) ? 1u : 0u;
     if (hdr_len + extra_credit + plen + 1u > len)
         return;
 
@@ -261,80 +360,98 @@ void bt_rfcomm_input(struct bt_rfcomm *rf, const uint8_t *data, size_t len)
     const uint8_t *payload = data + hdr_len + extra_credit;
 
     if (ftype == RF_SABM) {
-        /* Responder accepts DLCI 0 or data DLCI. */
+        /* Responder accepts DLCI 0 or a data DLCI. Each data DLCI is a channel
+         * of its own: the phone may open one and then another one. */
         (void)send_frame(rf, dlci, !rf->initiator, RF_UA | RF_PF, 0, 0, NULL, 0);
         if (dlci == 0) {
             rf->mux_up = 1;
         } else {
-            rf->data_dlci = dlci;
-            rf->data_up = 1;
-            if (!rf->msc_sent) {
-                rf->msc_sent = 1;
+            struct rf_chan *ch = chan_get(rf, dlci);
+            if (ch == NULL) {
+                LOGW(TAG, "no room for the RFCOMM channel %u", (unsigned)(dlci >> 1));
+                return;
+            }
+            ch->open = 1;
+            if (!ch->msc_sent) {
+                ch->msc_sent = 1;
                 send_msc(rf, dlci, 1);
             }
-            maybe_notify_ready(rf);
+            maybe_notify_ready(ch);
         }
     } else if (ftype == RF_UA) {
         if (dlci == 0 && !rf->mux_up) {
             rf->mux_up = 1;
-            if (rf->initiator && rf->data_dlci)
-                send_pn_cmd(rf, rf->data_dlci);
-        } else if (dlci == rf->data_dlci && !rf->data_up) {
-            rf->data_up = 1;
-            if (!rf->msc_sent) {
-                rf->msc_sent = 1;
-                send_msc(rf, dlci, 1);
+            if (rf->initiator && rf->out_dlci) {
+                struct rf_chan *ch = chan_find(rf, rf->out_dlci);
+                if (ch != NULL)
+                    send_pn_cmd(ch);
             }
-            maybe_notify_ready(rf);
+        } else if (dlci != 0) {
+            struct rf_chan *ch = chan_find(rf, dlci);
+            if (ch != NULL && !ch->open) {
+                ch->open = 1;
+                if (!ch->msc_sent) {
+                    ch->msc_sent = 1;
+                    send_msc(rf, dlci, 1);
+                }
+                maybe_notify_ready(ch);
+            }
         }
     } else if (ftype == RF_DISC) {
         (void)send_frame(rf, dlci, !rf->initiator, RF_UA | RF_PF, 0, 0, NULL, 0);
-        if (dlci == 0 || dlci == rf->data_dlci) {
+        if (dlci == 0) {
             bt_rfcomm_link_down(rf);
             if (rf->ops.on_closed)
                 rf->ops.on_closed(rf->ops.user);
+        } else {
+            struct rf_chan *ch = chan_find(rf, dlci);
+            if (ch != NULL)
+                chan_close(ch);
         }
     } else if (ftype == RF_DM) {
-        if (dlci == 0 || dlci == rf->data_dlci) {
+        if (dlci == 0) {
             bt_rfcomm_link_down(rf);
             if (rf->ops.on_closed)
                 rf->ops.on_closed(rf->ops.user);
+        } else {
+            struct rf_chan *ch = chan_find(rf, dlci);
+            if (ch != NULL)
+                chan_close(ch);
         }
     } else if (ftype == RF_UIH) {
         if (dlci == 0) {
             handle_mcc(rf, payload, plen);
             return;
         }
-        if (dlci != rf->data_dlci)
+        if (fch == NULL)
             return;
         int send_credits = 0;
         pthread_mutex_lock(&rf->lock);
         if (extra_credit) {
             uint8_t c = data[hdr_len];
             if (c) {
-                rf->tx_credits += c;
-                pthread_cond_broadcast(&rf->tx_cond);
+                fch->tx_credits += c;
+                pthread_cond_broadcast(&fch->tx_cond);
             }
         }
         if (plen > 0) {
-            for (size_t i = 0; i < plen && rf->rx_len < RF_RX_BUF_SZ; i++) {
-                rf->rx_ring[rf->rx_tail] = payload[i];
-                rf->rx_tail = (rf->rx_tail + 1u) % RF_RX_BUF_SZ;
-                rf->rx_len++;
+            for (size_t i = 0; i < plen && fch->rx_len < RF_RX_BUF_SZ; i++) {
+                fch->rx_ring[fch->rx_tail] = payload[i];
+                fch->rx_tail = (fch->rx_tail + 1u) % RF_RX_BUF_SZ;
+                fch->rx_len++;
             }
-            pthread_cond_broadcast(&rf->rx_cond);
-            if (rf->credit_flow) {
-                rf->rx_credits_held++;
-                if (rf->rx_credits_held >= 4 && RF_RX_BUF_SZ - rf->rx_len >= rf->mtu * 4u) {
-                    send_credits = rf->rx_credits_held;
-                    rf->rx_credits_held = 0;
+            pthread_cond_broadcast(&fch->rx_cond);
+            if (fch->credit_flow) {
+                fch->rx_credits_held++;
+                if (fch->rx_credits_held >= 4 && RF_RX_BUF_SZ - fch->rx_len >= fch->mtu * 4u) {
+                    send_credits = fch->rx_credits_held;
+                    fch->rx_credits_held = 0;
                 }
             }
         }
         pthread_mutex_unlock(&rf->lock);
         if (send_credits > 0)
-            (void)send_frame(rf, rf->data_dlci, rf->initiator, RF_UIH, 1, (uint8_t)send_credits,
-                             NULL, 0);
+            (void)send_frame(rf, dlci, rf->initiator, RF_UIH, 1, (uint8_t)send_credits, NULL, 0);
     }
 }
 
@@ -342,7 +459,8 @@ void bt_rfcomm_input(struct bt_rfcomm *rf, const uint8_t *data, size_t len)
 
 static int stream_read(struct wl_stream *s, uint8_t *buf, size_t len, int timeout_ms)
 {
-    struct bt_rfcomm *rf = (struct bt_rfcomm *)s;
+    struct rf_chan *ch = (struct rf_chan *)s;
+    struct bt_rfcomm *rf = ch->rf;
     struct timespec ts;
     int send_credits = 0;
     size_t got = 0;
@@ -360,30 +478,29 @@ static int stream_read(struct wl_stream *s, uint8_t *buf, size_t len, int timeou
     }
 
     pthread_mutex_lock(&rf->lock);
-    while (rf->rx_len == 0 && !rf->closed) {
+    while (ch->rx_len == 0 && !rf->closed && !ch->closed) {
         if (timeout_ms == 0)
             break;
-        int rc = timeout_ms < 0 ? pthread_cond_wait(&rf->rx_cond, &rf->lock)
-                                : pthread_cond_timedwait(&rf->rx_cond, &rf->lock, &ts);
+        int rc = timeout_ms < 0 ? pthread_cond_wait(&ch->rx_cond, &rf->lock)
+                                : pthread_cond_timedwait(&ch->rx_cond, &rf->lock, &ts);
         if (rc != 0)
             break;
     }
-    while (got < len && rf->rx_len > 0) {
-        buf[got++] = rf->rx_ring[rf->rx_head];
-        rf->rx_head = (rf->rx_head + 1u) % RF_RX_BUF_SZ;
-        rf->rx_len--;
+    while (got < len && ch->rx_len > 0) {
+        buf[got++] = ch->rx_ring[ch->rx_head];
+        ch->rx_head = (ch->rx_head + 1u) % RF_RX_BUF_SZ;
+        ch->rx_len--;
     }
-    int is_closed = rf->closed;
-    if (rf->credit_flow && rf->rx_credits_held > 0 && !rf->closed &&
-        RF_RX_BUF_SZ - rf->rx_len >= rf->mtu * 2u) {
-        send_credits = rf->rx_credits_held;
-        rf->rx_credits_held = 0;
+    int is_closed = rf->closed || ch->closed;
+    if (ch->credit_flow && ch->rx_credits_held > 0 && !rf->closed && !ch->closed &&
+        RF_RX_BUF_SZ - ch->rx_len >= ch->mtu * 2u) {
+        send_credits = ch->rx_credits_held;
+        ch->rx_credits_held = 0;
     }
     pthread_mutex_unlock(&rf->lock);
 
     if (send_credits > 0)
-        (void)send_frame(rf, rf->data_dlci, rf->initiator, RF_UIH, 1, (uint8_t)send_credits, NULL,
-                         0);
+        (void)send_frame(rf, ch->dlci, rf->initiator, RF_UIH, 1, (uint8_t)send_credits, NULL, 0);
 
     if (got > 0)
         return (int)got;
@@ -392,31 +509,32 @@ static int stream_read(struct wl_stream *s, uint8_t *buf, size_t len, int timeou
 
 static int stream_write(struct wl_stream *s, const uint8_t *buf, size_t len)
 {
-    struct bt_rfcomm *rf = (struct bt_rfcomm *)s;
+    struct rf_chan *ch = (struct rf_chan *)s;
+    struct bt_rfcomm *rf = ch->rf;
     size_t off = 0;
 
     while (off < len) {
         size_t chunk = len - off;
-        if (chunk > rf->mtu)
-            chunk = rf->mtu;
+        if (chunk > ch->mtu)
+            chunk = ch->mtu;
 
         pthread_mutex_lock(&rf->lock);
-        while (rf->credit_flow && rf->tx_credits <= 0 && !rf->closed) {
+        while (ch->credit_flow && ch->tx_credits <= 0 && !rf->closed && !ch->closed) {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_sec += 5;
-            if (pthread_cond_timedwait(&rf->tx_cond, &rf->lock, &ts) != 0)
+            if (pthread_cond_timedwait(&ch->tx_cond, &rf->lock, &ts) != 0)
                 break;
         }
-        if (rf->closed || (rf->credit_flow && rf->tx_credits <= 0)) {
+        if (rf->closed || ch->closed || (ch->credit_flow && ch->tx_credits <= 0)) {
             pthread_mutex_unlock(&rf->lock);
             return -1;
         }
-        if (rf->credit_flow)
-            rf->tx_credits--;
+        if (ch->credit_flow)
+            ch->tx_credits--;
         pthread_mutex_unlock(&rf->lock);
 
-        if (send_frame(rf, rf->data_dlci, rf->initiator, RF_UIH, 0, 0, buf + off, chunk) != 0)
+        if (send_frame(rf, ch->dlci, rf->initiator, RF_UIH, 0, 0, buf + off, chunk) != 0)
             return -1;
         off += chunk;
     }
@@ -425,16 +543,17 @@ static int stream_write(struct wl_stream *s, const uint8_t *buf, size_t len)
 
 static void stream_close(struct wl_stream *s)
 {
-    struct bt_rfcomm *rf = (struct bt_rfcomm *)s;
+    struct rf_chan *ch = (struct rf_chan *)s;
+    struct bt_rfcomm *rf = ch->rf;
     int was_open;
     pthread_mutex_lock(&rf->lock);
-    was_open = !rf->closed;
-    rf->closed = 1;
-    pthread_cond_broadcast(&rf->rx_cond);
-    pthread_cond_broadcast(&rf->tx_cond);
+    was_open = ch->open && !ch->closed;
+    ch->closed = 1;
+    pthread_cond_broadcast(&ch->rx_cond);
+    pthread_cond_broadcast(&ch->tx_cond);
     pthread_mutex_unlock(&rf->lock);
-    if (was_open && rf->data_up)
-        (void)send_frame(rf, rf->data_dlci, rf->initiator, RF_DISC | RF_PF, 0, 0, NULL, 0);
+    if (was_open)
+        (void)send_frame(rf, ch->dlci, rf->initiator, RF_DISC | RF_PF, 0, 0, NULL, 0);
 }
 
 struct bt_rfcomm *bt_rfcomm_create(int initiator, const struct bt_rfcomm_ops *ops)
@@ -449,20 +568,25 @@ struct bt_rfcomm *bt_rfcomm_create(int initiator, const struct bt_rfcomm_ops *op
     rf->initiator = initiator ? 1 : 0;
     rf->ops = *ops;
     rf->mtu = RF_MAX_MTU;
-    rf->stream.read = stream_read;
-    rf->stream.write = stream_write;
-    rf->stream.close = stream_close;
     pthread_mutex_init(&rf->lock, NULL);
     pthread_condattr_init(&ca);
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_cond_init(&rf->rx_cond, &ca);
-    pthread_cond_init(&rf->tx_cond, &ca);
+    for (int i = 0; i < RF_MAX_CHANS; i++) {
+        struct rf_chan *ch = &rf->chans[i];
+        ch->rf = rf;
+        ch->stream.read = stream_read;
+        ch->stream.write = stream_write;
+        ch->stream.close = stream_close;
+        pthread_cond_init(&ch->rx_cond, &ca);
+        pthread_cond_init(&ch->tx_cond, &ca);
+    }
     pthread_condattr_destroy(&ca);
     return rf;
 }
 
 int bt_rfcomm_connect(struct bt_rfcomm *rf, uint8_t remote_channel)
 {
+    struct rf_chan *ch;
     if (!rf || !rf->initiator || remote_channel < 1 || remote_channel > 30)
         return -1;
     /* Direction bit D = !initiator for outgoing client -> server channel, so
@@ -470,7 +594,10 @@ int bt_rfcomm_connect(struct bt_rfcomm *rf, uint8_t remote_channel)
      * Wait: per Bluetooth RFCOMM spec §5.4, D bit = 1 for the responder of
      * DLCI 0, D = 0 for the initiator of DLCI 0; server channel on responder
      * has D = 0 -> DLCI = (ch << 1) | 0! (i.e. direction = !initiator). */
-    rf->data_dlci = (uint8_t)(remote_channel << 1);
+    ch = chan_get(rf, (uint8_t)(remote_channel << 1));
+    if (ch == NULL)
+        return -1;
+    rf->out_dlci = ch->dlci;
     return send_frame(rf, 0, 1, RF_SABM | RF_PF, 0, 0, NULL, 0);
 }
 
@@ -480,14 +607,13 @@ void bt_rfcomm_link_down(struct bt_rfcomm *rf)
         return;
     pthread_mutex_lock(&rf->lock);
     rf->closed = 1;
-    pthread_cond_broadcast(&rf->rx_cond);
-    pthread_cond_broadcast(&rf->tx_cond);
+    for (int i = 0; i < RF_MAX_CHANS; i++) {
+        rf->chans[i].open = 0;
+        rf->chans[i].closed = 1;
+        pthread_cond_broadcast(&rf->chans[i].rx_cond);
+        pthread_cond_broadcast(&rf->chans[i].tx_cond);
+    }
     pthread_mutex_unlock(&rf->lock);
-}
-
-struct wl_stream *bt_rfcomm_stream(struct bt_rfcomm *rf)
-{
-    return rf ? &rf->stream : NULL;
 }
 
 void bt_rfcomm_destroy(struct bt_rfcomm *rf)
@@ -495,8 +621,10 @@ void bt_rfcomm_destroy(struct bt_rfcomm *rf)
     if (!rf)
         return;
     bt_rfcomm_link_down(rf);
-    pthread_cond_destroy(&rf->rx_cond);
-    pthread_cond_destroy(&rf->tx_cond);
+    for (int i = 0; i < RF_MAX_CHANS; i++) {
+        pthread_cond_destroy(&rf->chans[i].rx_cond);
+        pthread_cond_destroy(&rf->chans[i].tx_cond);
+    }
     pthread_mutex_destroy(&rf->lock);
     free(rf);
 }

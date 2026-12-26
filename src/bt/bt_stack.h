@@ -24,7 +24,8 @@ struct bt_stack_cfg {
     /* Called when an RFCOMM iAP2 channel is ready (outgoing or incoming).
      * `stream` stays valid until bt_stack_stop(); once its link is
      * gone, read and write return -1. */
-    void (*on_rfcomm_ready)(void *user, struct wl_stream *stream, const char *peer_mac);
+    void (*on_rfcomm_ready)(void *user, struct wl_stream *stream, const char *peer_mac,
+                            unsigned channel);
     /* Called if the active RFCOMM/ACL link drops unexpectedly. */
     void (*on_rfcomm_closed)(void *user, const char *peer_mac);
     void *user;
