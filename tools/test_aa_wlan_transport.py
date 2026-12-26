@@ -56,6 +56,28 @@ static void *drain(void *arg)
     return 0;
 }
 
+/* The helper writes the link a moment after the plugin puts the flag file
+ * there: the session must wait for it. */
+static void *make_link(void *arg)
+{
+    (void)arg;
+    { struct timespec s = { 0, 300000000 }; nanosleep(&s, 0); }   /* 300 ms */
+    {
+        int fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR | O_CREAT, AA_WLAN_LINK_MODE);
+        assert(fd >= 0);
+        assert(ftruncate(fd, AA_WLAN_BYTES) == 0);
+        void *p = mmap(0, AA_WLAN_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        assert(p != MAP_FAILED);
+        aa_wlan_hdr *h = (aa_wlan_hdr *)p;
+        memset(h, 0, sizeof *h);
+        h->magic = AA_WLAN_LINK_MAGIC;
+        h->size = AA_WLAN_BYTES;
+        h->state = AA_WLAN_PHONE_IN;
+        close(fd);
+    }
+    return 0;
+}
+
 int main(void)
 {
     aa_transport_t t;
@@ -140,7 +162,28 @@ int main(void)
         assert(t.send(t.ctx, out, 16) < 0);
     }
 
-    aa_wlan_close(&t);
+    /* 6. The session closes: it says that it is done, but the state is the
+     *    helper's: only the helper knows whether the phone is still there. */
+    {
+        g_h->state = AA_WLAN_PHONE_IN;
+        aa_wlan_close(&t);
+        assert(g_h->state == AA_WLAN_PHONE_IN);
+        assert(g_h->session_taken == 0);
+    }
+    /* 7. The helper has not written the link yet: the session waits for it
+     *    instead of saying that the phone is not there. */
+    {
+        pthread_t th;
+        aa_transport_t t2;
+        assert(shm_unlink(AA_WLAN_LINK_NAME) == 0);
+        assert(pthread_create(&th, NULL, make_link, NULL) == 0);
+        assert(aa_wlan_open(0, 5, &t2) == 0);
+        aa_wlan_close(&t2);
+        pthread_join(th, 0);
+    }
+
+    shm_unlink(AA_WLAN_LINK_NAME);
+
     printf("aa_wlan: the transport carries the bytes and waits for room\n");
     return 0;
 }

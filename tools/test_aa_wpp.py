@@ -67,6 +67,23 @@ static size_t put_varint(uint8_t *p, uint32_t field, uint64_t v)
     return o;
 }
 
+/* Reads a varint back: the second reading of the bytes the writer made. */
+static uint64_t get_varint(const uint8_t *p, size_t n, uint32_t *field)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    size_t o = 0;
+    *field = p[o++] >> 3;
+    while (o < n) {
+        uint8_t b = p[o++];
+        v |= (uint64_t)(b & 0x7f) << shift;
+        shift += 7;
+        if (!(b & 0x80))
+            break;
+    }
+    return v;
+}
+
 int main(void)
 {
     struct aa_wpp_cfg cfg;
@@ -113,6 +130,13 @@ int main(void)
     assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_PING_RESPONSE);
     /* the timestamp is echoed: the payload holds the field 1 with the same number */
     assert(sent[4] == 0x08); /* field 1, varint */
+    {
+        uint32_t field = 0;
+        size_t plen = ((size_t)sent[0] << 8) | sent[1];
+        uint64_t echoed = get_varint(sent + 4, plen, &field);
+        assert(field == 1);
+        assert(echoed == 1234567890123ull);   /* the whole number, not half of it */
+    }
 
     /* 4. A frame that arrives in two pieces is still understood. */
     sent_n = 0;
@@ -130,6 +154,17 @@ int main(void)
     assert(aa_wpp_feed(w, frame, n) == (int)n);
     assert(rejected_calls == 1);
     assert(rejected_reason == 9);
+
+    /* 6. A frame that does not fit is refused: the stream is out of step and
+     *       there is no way to find the next frame in it. */
+    {
+        uint8_t big[8];
+        big[0] = 0x08;   /* 2048 bytes: more than the parser holds */
+        big[1] = 0x00;
+        big[2] = 0x00;
+        big[3] = 0x01;
+        assert(aa_wpp_feed(w, big, 4) < 0);
+    }
 
     aa_wpp_destroy(w);
     printf("aa_wpp: version request, setup information, ping and answers are right\n");

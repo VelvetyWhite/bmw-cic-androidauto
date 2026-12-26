@@ -22,6 +22,27 @@ assert xml.find(".//hmiState[@id='10']//button[@action='196']").get("model") == 
 ids = [e.get("id") for tag in ("actions", "models", "hmiStates", "events") for e in xml.find(f".//{tag}").iter()
        if e.get("id") and e.tag != "property"]
 assert len(ids) == len(set(ids))
+
+# The ids of the code and the ids of the XML must be the same: the plugin sets
+# the models of the buttons by number, and a number that points at another
+# model is a label on the wrong button.
+import re
+hdr = (plugin / "aap_app.h").read_text(encoding="utf-8")
+def const(name):
+    m = re.search(r"\b%s\s*=\s*(\d+)" % name, hdr)
+    assert m, name
+    return m.group(1)
+for action, model in (("ACTION_AUDIO", "MODEL_AUDIO_ON"), ("ACTION_LOGS", "MODEL_LOGS_ON"),
+                      ("ACTION_AUTO", "MODEL_AUTO_ON"), ("ACTION_WLAN", "MODEL_WLAN_ON")):
+    b = xml.find(f".//radiobutton[@action='{const(action)}']")
+    assert b is not None, action
+    assert b.get("model") == const(model), action
+first = int(const("MODEL_BTN_FIRST"))
+for i, action in enumerate(("ACTION_AUDIO", "ACTION_LOGS", "ACTION_AUTO")):
+    b = xml.find(f".//radiobutton[@action='{const(action)}']")
+    assert b.get("textModel") == str(first + 3 + i), action
+wl = xml.find(f".//radiobutton[@action='{const('ACTION_WLAN')}']")
+assert wl.get("textModel") == const("MODEL_WLAN_TEXT")
 for c in controls:
     assert xml.find(f".//raBoolModel[@id='{c.get('model')}']") is not None
     assert xml.find(f".//raDataModel[@id='{c.get('textModel')}']") is not None
