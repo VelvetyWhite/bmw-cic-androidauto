@@ -195,16 +195,18 @@ static int attr_wanted(const struct elem *ids, uint16_t id)
     return 0;
 }
 
+/* The attributes of every record, and how many there are. */
+static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
+static const size_t COUNTS[RECORDS] = {
+    sizeof(IAP2_ATTRS) / sizeof(IAP2_ATTRS[0]),
+    sizeof(PNP_ATTRS) / sizeof(PNP_ATTRS[0]),
+    sizeof(AA_ATTRS) / sizeof(AA_ATTRS[0]),
+    sizeof(HFP_ATTRS) / sizeof(HFP_ATTRS[0]),
+};
+
 /* The wanted attributes of record r as one sequence. All records are under 256 bytes. */
 static size_t build_record(int r, const struct elem *ids, uint8_t *out)
 {
-    static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
-    static const size_t COUNTS[RECORDS] = {
-        sizeof(IAP2_ATTRS) / sizeof(IAP2_ATTRS[0]),
-        sizeof(PNP_ATTRS) / sizeof(PNP_ATTRS[0]),
-        sizeof(AA_ATTRS) / sizeof(AA_ATTRS[0]),
-        sizeof(HFP_ATTRS) / sizeof(HFP_ATTRS[0]),
-    };
     const struct attr *a = TABLES[r];
     size_t n = COUNTS[r];
     size_t o = 2;
@@ -319,13 +321,6 @@ static int scan_uuid(const uint8_t *p, size_t len, const uint8_t *want)
 /* Does the record carry this UUID? */
 static int record_has_uuid(int r, const uint8_t *want)
 {
-    static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
-    static const size_t COUNTS[RECORDS] = {
-        sizeof(IAP2_ATTRS) / sizeof(IAP2_ATTRS[0]),
-        sizeof(PNP_ATTRS) / sizeof(PNP_ATTRS[0]),
-        sizeof(AA_ATTRS) / sizeof(AA_ATTRS[0]),
-        sizeof(HFP_ATTRS) / sizeof(HFP_ATTRS[0]),
-    };
     int found = 0;
     size_t i = 0;
 
