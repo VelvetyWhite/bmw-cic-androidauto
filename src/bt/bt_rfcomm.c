@@ -515,8 +515,15 @@ static int stream_write(struct wl_stream *s, const uint8_t *buf, size_t len)
 
     while (off < len) {
         size_t chunk = len - off;
-        if (chunk > ch->mtu)
+        if (chunk > ch->mtu) {
+            /* The write does not fit in one packet. The protocols above say
+             * that their frames leave in one write, and a frame that arrives
+             * in two is one the phone cannot read: say so, because the symptom
+             * would otherwise only be a phone that stops talking. */
+            LOGW(TAG, "a write of %u bytes does not fit in the MTU %u: it is split",
+                 (unsigned)len, (unsigned)ch->mtu);
             chunk = ch->mtu;
+        }
 
         pthread_mutex_lock(&rf->lock);
         while (ch->credit_flow && ch->tx_credits <= 0 && !rf->closed && !ch->closed) {
