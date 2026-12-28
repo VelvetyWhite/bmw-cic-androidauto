@@ -72,8 +72,6 @@
 static aa_wlan_hdr *g_link;
 static int g_link_fd = -1;
 static struct wl_wireless *g_wl;
-static struct aa_wpp *g_wpp;
-static struct wl_stream *g_stream;
 static uint16_t g_bound_port;      /* the port the projection endpoint listens on */
 static int g_sock = -1;
 static volatile int g_stop;
@@ -81,6 +79,18 @@ static volatile int g_stop;
  * end before the next connection starts, or the bytes of two phones would end up
  * in the same ring. */
 static volatile int g_conn_end;
+
+/* The projection protocol of the channel that is open. The reader thread owns
+ * it: the Bluetooth thread only starts a new one, and the reader of the old
+ * channel ends with the protocol of that channel. Two threads must never touch
+ * one instance: the Bluetooth thread used to free the instance while the reader
+ * of the old channel was still reading from it. */
+struct wpp_channel {
+    struct wl_stream *stream;
+    struct aa_wpp *wpp;
+};
+static pthread_mutex_t g_channel_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct wpp_channel *g_channel;   /* the channel that is open */
 
 static int64_t wl_now_ms(void)
 {
@@ -135,7 +145,7 @@ static int link_open(void)
         h->tx.wpos = 0;
         h->tx.rpos = 0;
     }
-    h->fail[0] = 0;
+    h->reason = AA_WLAN_FAIL_NONE;
     g_link = h;
     g_link_fd = fd;
     return 0;
@@ -194,7 +204,7 @@ static void wpp_rejected(void *user, int reason)
     /* The session waits for the phone: it must be told that the phone will
      * not come, and why. */
     if (g_link != NULL) {
-        snprintf(g_link->fail, sizeof g_link->fail, "the phone refused the projection (%d)", reason);
+        g_link->reason = AA_WLAN_FAIL_REFUSED;
         link_state(AA_WLAN_FAILED);
     }
 }
@@ -208,31 +218,47 @@ static void wpp_rejected(void *user, int reason)
  * ends, so that the phone stays reachable and can be invited again. */
 static void *rfcomm_reader(void *arg)
 {
-    struct wl_stream *s = arg;
+    struct wpp_channel *ch = arg;
+    struct wl_stream *s = ch->stream;
     uint8_t buf[512];
+    int current;
     for (;;) {
         int n = s->read(s, buf, sizeof buf, 500);
         if ((g_stop != 0) || (n < 0)) {
             break;
         }
-        if ((n > 0) && (g_wpp != NULL)) {
-            if (aa_wpp_feed(g_wpp, buf, (size_t)n) < 0) {
+        if ((n > 0) && (ch->wpp != NULL)) {
+            if (aa_wpp_feed(ch->wpp, buf, (size_t)n) < 0) {
                 /* The stream is out of step: there is no way to find the next
                  * frame in it. The link is over. */
                 LOGW(TAG, "the phone sent something the protocol does not understand");
                 break;
             }
         }
-        if (g_wpp != NULL) {
+        if (ch->wpp != NULL) {
             /* The protocol waits for the phone: the read times out every now
              * and then, and the wait has to end some way. */
-            aa_wpp_tick(g_wpp);
+            aa_wpp_tick(ch->wpp);
         }
     }
     LOGI(TAG, "the Bluetooth link with the phone is gone");
     /* A phone that comes back opens a new channel: the reader of the old one
-     * must not say that the phone is gone. */
-    if (s == g_stream) {
+     * must not say that the phone is gone. It is the current channel only if
+     * no other one has taken its place. */
+    pthread_mutex_lock(&g_channel_lock);
+    current = (g_channel == ch);
+    if (current) {
+        g_channel = NULL;
+    }
+    pthread_mutex_unlock(&g_channel_lock);
+    /* The protocol of this channel goes with the channel: nobody else holds
+     * it, and the Bluetooth thread never touches it. */
+    if (ch->wpp != NULL) {
+        aa_wpp_destroy(ch->wpp);
+        ch->wpp = NULL;
+    }
+    free(ch);
+    if (current) {
         link_state(AA_WLAN_PHONE_OUT);
     }
     return 0;
@@ -242,6 +268,8 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
                            unsigned channel)
 {
     struct aa_wpp_cfg cfg;
+    struct aa_wpp *wpp;
+    struct wpp_channel *ch;
     pthread_t reader;
     char bssid[18];
     const uint8_t *raw;
@@ -261,13 +289,9 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
         return;
     }
     LOGI(TAG, "the phone opened the projection channel");
-    /* A phone that comes back opens a new channel: the state of the last one
-     * is of no use any more. */
-    if (g_wpp != NULL) {
-        aa_wpp_destroy(g_wpp);
-        g_wpp = NULL;
-    }
-    g_stream = stream;
+    /* A phone that comes back opens a new channel: the protocol of the old one
+     * goes with its reader, and the old reader must not say that the phone is
+     * gone. This thread never touches the old channel again. */
 
     memset(&cfg, 0, sizeof cfg);
     cfg.ssid = wl_wireless_ssid(g_wl);
@@ -286,17 +310,40 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
     cfg.on_ready = wpp_ready;
     cfg.on_rejected = wpp_rejected;
 
-    g_wpp = aa_wpp_create(&cfg);
-    if (!g_wpp) {
+    wpp = aa_wpp_create(&cfg);
+    if (!wpp) {
         LOGE(TAG, "no room for the protocol state");
         return;
     }
-    if (aa_wpp_start(g_wpp) != 0) {
+    if (aa_wpp_start(wpp) != 0) {
         LOGE(TAG, "cannot ask the phone for its version");
+        aa_wpp_destroy(wpp);
         return;
     }
-    if (pthread_create(&reader, NULL, rfcomm_reader, stream) == 0) {
+    ch = calloc(1, sizeof *ch);
+    if (!ch) {
+        LOGE(TAG, "no room for the channel");
+        aa_wpp_destroy(wpp);
+        return;
+    }
+    ch->stream = stream;
+    ch->wpp = wpp;
+    /* The channel is the current one before the reader starts: a reader that
+     * ends at once has to find it there. */
+    pthread_mutex_lock(&g_channel_lock);
+    g_channel = ch;
+    pthread_mutex_unlock(&g_channel_lock);
+    if (pthread_create(&reader, NULL, rfcomm_reader, ch) == 0) {
         pthread_detach(reader);
+    } else {
+        LOGE(TAG, "cannot read the projection channel");
+        pthread_mutex_lock(&g_channel_lock);
+        if (g_channel == ch) {
+            g_channel = NULL;
+        }
+        pthread_mutex_unlock(&g_channel_lock);
+        aa_wpp_destroy(wpp);
+        free(ch);
     }
 }
 
@@ -433,7 +480,7 @@ int main(int argc, char **argv)
     qnx = wl_rtl_qnx_open(deadline, 0, &wlan, &bt);
     if (!qnx) {
         LOGE(TAG, "no Wi-Fi dongle");
-        snprintf(g_link->fail, sizeof g_link->fail, "no Wi-Fi dongle");
+        g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
         link_state(AA_WLAN_FAILED);
         return 2;
     }
@@ -449,7 +496,7 @@ int main(int argc, char **argv)
     if (!g_wl) {
         const char *step = wl_wireless_failed_step();
         LOGE(TAG, "the radio did not come up: %s", step ? step : "unknown");
-        snprintf(g_link->fail, sizeof g_link->fail, "%s", step ? step : "wireless");
+        g_link->reason = AA_WLAN_FAIL_RADIO;
         link_state(AA_WLAN_FAILED);
         wl_rtl_qnx_close(qnx);
         return 3;
@@ -464,7 +511,7 @@ int main(int argc, char **argv)
     g_bound_port = (uint16_t)bound_port;
     if (listen_fd < 0) {
         LOGE(TAG, "cannot listen on the port %d", WPP_PROJECTION_PORT);
-        snprintf(g_link->fail, sizeof g_link->fail, "cannot listen on the port");
+        g_link->reason = AA_WLAN_FAIL_PORT;
         link_state(AA_WLAN_FAILED);
         wl_wireless_stop(g_wl);
         wl_rtl_qnx_close(qnx);
@@ -497,7 +544,6 @@ int main(int argc, char **argv)
          * small and often, and Nagle would hold them back. */
         wl_sock_tcp_tune(fd);
         LOGI(TAG, "the phone is on the line");
-        g_link->peer_ip = 0;
         g_conn_end = 0;
         have_t1 = (pthread_create(&t1, NULL, sock_to_session, 0) == 0);
         have_t2 = (pthread_create(&t2, NULL, session_to_sock, 0) == 0);
@@ -505,8 +551,7 @@ int main(int argc, char **argv)
             LOGE(TAG, "cannot start the threads of the connection");
             g_conn_end = 1;
             if (g_link != NULL) {
-                snprintf(g_link->fail, sizeof g_link->fail,
-                         "the threads of the connection did not start");
+                g_link->reason = AA_WLAN_FAIL_THREADS;
             }
             link_state(AA_WLAN_FAILED);
             if (g_sock >= 0) {
@@ -556,9 +601,9 @@ int main(int argc, char **argv)
         wl_sock_shutdown(g_sock);
         wl_sock_close(g_sock);
     }
-    if (g_wpp != NULL) {
-        aa_wpp_destroy(g_wpp);
-    }
+    /* The protocol of the projection belongs to the reader of its channel:
+     * that reader ends it when the channel does. This thread must not free it
+     * under the reader's feet. */
     /* The answering of the hands-free profile reads from a channel of the
      * Bluetooth stack: it has to stop before the stack goes. */
     aa_hfp_stop();
