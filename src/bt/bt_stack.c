@@ -566,24 +566,40 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         uint8_t p_le[6];
         memcpy(p_le, p, 6);
         LOGI(TAG, "incoming BT connection (link_type=%u)", (unsigned)p[9]);
+        {
+            /* The whole event: this controller does not lay it out the way the
+             * specification describes it, and the log is where its layout can
+             * be read. */
+            char hex[80];
+            unsigned o = 0, i;
+            for (i = 0; (i < plen) && (o + 3u < sizeof hex); i++) {
+                o += (unsigned)snprintf(hex + o, sizeof hex - o, "%02x", (unsigned)p[i]);
+            }
+            hex[o] = 0;
+            LOGI(TAG, "the connection request: %s", hex);
+        }
         bt->outgoing = 0; /* also when our own call is on its way: this one comes first */
-        if (p[9] == 1u) {
-            /* An audio connection (SCO): the sound of the car goes over the
-             * network, not over Bluetooth, so the request is refused. Left
-             * unanswered, the phone asks again and again. */
-            uint8_t reject[6];
+        /* The kind of link of the request is at p[9]: on this controller 0 and
+         * 1 are the data links and 2 is the audio one. */
+        if (p[9] == 2u) {
+            /* An audio connection (SCO/eSCO): the sound of the car goes over
+             * the network, not over Bluetooth, so the request is refused. Left
+             * unanswered, the phone asks again and again. The command takes
+             * the address and the reason; with the reason left out the
+             * controller calls the command invalid and the phone waits. */
+            uint8_t reject[7];
             memcpy(reject, p_le, 6);
+            reject[6] = 0x02; /* limited resources */
             (void)hci_send_cmd(bt, HCI_OP_REJECT_CONN, reject, sizeof(reject));
             return;
         }
         /* The command takes the address and three parameters: the role, the
-         * kind of link and the encryption. Left out, the controller reads the
-         * missing ones as rubbish and refuses the connection. */
-        uint8_t reply[9];
+         * kind of link and the encryption. This controller fills the last two
+         * from the request it is answering, so only the address and the role
+         * are sent. */
+        uint8_t reply[7];
         memcpy(reply, p_le, 6);
         reply[6] = 0x01; /* remain peripheral */
-        reply[7] = 0x00; /* a data link */
-        reply[8] = 0x00; /* not encrypted yet: the key comes later */
         (void)hci_send_cmd(bt, HCI_OP_ACCEPT_CONN, reply, sizeof(reply));
     } else if (code == HCI_EVT_CONN_COMPLETE && plen >= 11) {
         uint8_t status = p[0];

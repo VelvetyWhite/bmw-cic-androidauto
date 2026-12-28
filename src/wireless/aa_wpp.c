@@ -264,9 +264,9 @@ enum { WPP_STATE_IDLE, WPP_STATE_VERSION_SENT, WPP_STATE_SETUP_SENT, WPP_STATE_R
  * phone reads the length and the type of a frame from the bytes of a single
  * packet, and a frame that arrives in two is a frame it cannot read. The
  * transport splits what does not fit and says so in its log, so this bound is
- * what keeps the frames whole. The phone negotiated 256 at the lowest (car
- * log) and 660 at the highest; the biggest frame that is sent is the setup
- * information, about a hundred bytes. */
+ * what keeps the frames whole. The smallest MTU a phone has offered is 256;
+ * the biggest frame that is sent is the setup information, about a hundred
+ * bytes. */
 #define WPP_MAX_SEND 240u
 
 struct aa_wpp {

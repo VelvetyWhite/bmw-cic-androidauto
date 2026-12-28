@@ -136,6 +136,15 @@ static int fake_recv_acl(struct bt_hci_usb *u, uint8_t *buf, size_t cap, int tim
 
 static void fake_close(struct bt_hci_usb *u) { (void)u; }
 
+/* Forgets the commands that went out, so that a case does not find the
+ * command of the case before it. */
+static void clear_cmds(void)
+{
+    pthread_mutex_lock(&g_lock);
+    g_ncmds = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
 /* The command of the given opcode among the ones that went out, or 0. */
 static int find_cmd(uint16_t opcode, uint8_t *out, int cap)
 {
@@ -195,7 +204,7 @@ int main(void)
     bt = bt_stack_start(&usb, &cfg);
     assert(bt);
 
-    /* 1. The phone asks for a data link with authentication (link type 2).
+    /* 1. The phone asks for a data link (link type 1, car log 2026-12-28).
      *    The stack has to answer with the whole command: the address and the
      *    role, the kind of link and the encryption. */
     memset(req, 0, sizeof req);
@@ -203,35 +212,53 @@ int main(void)
     req[1] = 0x0a;             /* the length of its parameters */
     req[2] = 0x11; req[3] = 0x22; req[4] = 0x33;   /* the phone */
     req[5] = 0x44; req[6] = 0x55; req[7] = 0x66;
-    req[11] = 2;               /* a data link with authentication */
+    req[11] = 1;               /* a data link */
+    clear_cmds();
     queue_event(req, 12);
     n = wait_cmd(HCI_OP_ACCEPT_CONN, cmd, (int)sizeof cmd);
     /* the command on the wire: the opcode, the length of the parameters and
-     * then the address and the three parameters */
-    assert(n == 12);
-    assert(cmd[2] == 9);       /* the address and three parameters */
+     * then the address and the role. The controller fills the kind of link
+     * and the encryption from the request itself: the shorter command is the
+     * one that is known to work on it (car log 2026-12-28). */
+    assert(n == 10);
+    assert(cmd[2] == 7);       /* the address and the role */
     assert(cmd[3] == 0x11 && cmd[4] == 0x22 && cmd[5] == 0x33);
     assert(cmd[6] == 0x44 && cmd[7] == 0x55 && cmd[8] == 0x66);
     assert(cmd[9] == 0x01);    /* the head unit stays the peripheral */
-    assert(cmd[10] == 0x00);   /* a data link */
-    assert(cmd[11] == 0x00);   /* not encrypted yet: the key comes later */
 
-    /* 2. An audio link (link type 1) is refused: the sound of the car goes
-     *    over the network, not over Bluetooth. */
+    /* 2. The other data link (link type 0, the hands-free channel) is a data
+     *    link as well: it is accepted the same way. */
     memset(req, 0, sizeof req);
     req[0] = 0x04;
     req[1] = 0x0a;
     req[2] = 0xaa; req[3] = 0xbb; req[4] = 0xcc;
     req[5] = 0xdd; req[6] = 0xee; req[7] = 0xff;
-    req[11] = 1;               /* an audio link */
+    req[11] = 0;               /* a data link */
+    clear_cmds();
+    queue_event(req, 12);
+    n = wait_cmd(HCI_OP_ACCEPT_CONN, cmd, (int)sizeof cmd);
+    assert(n == 10);           /* the same command as for the first one */
+
+    /* 3. An audio link (link type 2) is refused: the sound of the car goes
+     *    over the network, not over Bluetooth. The command takes the address
+     *    and the reason; with the reason left out the controller calls the
+     *    command invalid and the phone waits. */
+    memset(req, 0, sizeof req);
+    req[0] = 0x04;
+    req[1] = 0x0a;
+    req[2] = 0xaa; req[3] = 0xbb; req[4] = 0xcc;
+    req[5] = 0xdd; req[6] = 0xee; req[7] = 0xff;
+    req[11] = 2;               /* an audio link */
+    clear_cmds();
     queue_event(req, 12);
     n = wait_cmd(HCI_OP_REJECT_CONN, cmd, (int)sizeof cmd);
-    assert(n == 9);            /* the header and the address of the phone */
-    assert(cmd[2] == 6);
+    assert(n == 10);           /* the header, the address and the reason */
+    assert(cmd[2] == 7);
     assert(cmd[3] == 0xaa && cmd[4] == 0xbb && cmd[5] == 0xcc);
+    assert(cmd[9] == 0x02);    /* limited resources */
 
     bt_stack_stop(bt);
-    printf("aa_bt: the phone's connection is accepted whole, the audio link is refused\n");
+    printf("aa_bt: the phone's data links are accepted, the audio link is refused\n");
     return 0;
 }
 """
