@@ -196,7 +196,11 @@ def build_aawireless(t, b, mbedtls):
            '-I' + str(SRC / 'net'), '-I' + str(SRC / 'lwip_port'),
            '-I' + str(lwip / 'src/include'), '-I' + str(mbedtls / 'include'),
            '-I' + str(mbedtls / 'library')]
-    flags = ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall'] + inc
+    flags = ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall',
+             # The helper's own mbed TLS configuration: the crypto the radio needs
+             # (AES, HMAC-SHA1, the DRBG) and none of the TLS, and the entropy of
+             # the CIC, which has no /dev/random.
+             '-DMBEDTLS_USER_CONFIG_FILE=<wl_mbedtls_config.h>'] + inc
     srcs = []
     srcs += third_party_sources('lwip')
     srcs += [SRC / 'lwip_port' / 'sys_arch.c']
@@ -204,8 +208,8 @@ def build_aawireless(t, b, mbedtls):
     srcs += sorted((SRC / 'bt').glob('*.c'))
     srcs += sorted((SRC / 'net').glob('*.c'))
     srcs += [SRC / 'common' / 'wl_log.c']
-    # mbed TLS with its own configuration: the session's reduced one has no entropy
-    # source and no ctr_drbg, and the access point needs both.
+    # mbed TLS with the configuration above: the whole library is compiled, and
+    # what that configuration leaves out compiles to nothing.
     srcs += [f for f in sorted((mbedtls / 'library').glob('*.c'))
              if f.name not in ('net_sockets.c', 'timing.c')]
     objs = []

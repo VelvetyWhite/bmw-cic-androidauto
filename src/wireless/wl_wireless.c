@@ -148,18 +148,21 @@ static uint64_t mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-static void rng_fill(struct wl_wireless *w, uint8_t *out, size_t len)
+/* Fills the bytes with the random of the DRBG. Returns 0, or -1 when there is
+ * none: the keys of the access point must not be made from the clock. A
+ * generator that cannot be seeded means a timer that does not vary enough, and
+ * a key that an attacker can guess from the time of the boot is worse than no
+ * access point at all. */
+static int rng_fill(struct wl_wireless *w, uint8_t *out, size_t len)
 {
     if (w->rng_ready && mbedtls_ctr_drbg_random(&w->drbg, out, len) == 0)
-        return;
-    uint64_t t = mono_ms();
-    for (size_t i = 0; i < len; i++) {
-        t = t * 6364136223846793005ull + 1442695040888963407ull;
-        out[i] = (uint8_t)(t >> 32);
-    }
+        return 0;
+    LOGE(TAG, "no entropy for the keys of the access point");
+    memset(out, 0, len);
+    return -1;
 }
 
-static void load_or_make_psk(struct wl_wireless *w, const char *state_dir)
+static int load_or_make_psk(struct wl_wireless *w, const char *state_dir)
 {
     static const char alnum[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     char path[300];
@@ -174,14 +177,15 @@ static void load_or_make_psk(struct wl_wireless *w, const char *state_dir)
                     memcpy(w->passphrase, line, n);
                     w->passphrase[n] = '\0';
                     fclose(f);
-                    return;
+                    return 0;
                 }
             }
             fclose(f);
         }
     }
     uint8_t rnd[16];
-    rng_fill(w, rnd, sizeof(rnd));
+    if (rng_fill(w, rnd, sizeof(rnd)) != 0)
+        return -1;
     for (int i = 0; i < 16; i++)
         w->passphrase[i] = alnum[rnd[i] % (sizeof(alnum) - 1u)];
     w->passphrase[16] = '\0';
@@ -193,6 +197,7 @@ static void load_or_make_psk(struct wl_wireless *w, const char *state_dir)
             fclose(f);
         }
     }
+    return 0;
 }
 
 /* ---- wl_ap_mlme callbacks ---- */
@@ -348,7 +353,9 @@ static int cb_beacon_changed(void *user)
 
 static void cb_rand(void *user, uint8_t *out, size_t len)
 {
-    rng_fill((struct wl_wireless *)user, out, len);
+    /* The radio only runs when the keys were made, so the generator is ready
+     * here: the return is not needed. */
+    (void)rng_fill((struct wl_wireless *)user, out, len);
 }
 
 static void cb_sta_authorized(void *user, const uint8_t sta_mac[6])
@@ -568,9 +575,13 @@ static void *keys_main(void *arg)
 {
     struct wl_wireless *w = arg;
     if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
-                              (const unsigned char *)"bmw-cic-wifi", 12) == 0)
+                              (const unsigned char *)"bmw-cic-wifi", 12) == 0) {
         w->rng_ready = 1;
-    load_or_make_psk(w, w->cfg.state_dir);
+    } else {
+        LOGE(TAG, "the random generator could not be seeded");
+    }
+    if (load_or_make_psk(w, w->cfg.state_dir) != 0)
+        return NULL;  /* keys_ok stays 0: the radio does not come up */
     w->keys_ok = wl_ap_wpa2_pbkdf2_pmk(w->passphrase, w->ssid, w->pmk) == 0;
     return NULL;
 }
@@ -690,7 +701,10 @@ struct wl_wireless *wl_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
     memcpy(mcfg.bssid, w->bssid, 6);
     snprintf(mcfg.ssid, sizeof(mcfg.ssid), "%s", w->ssid);
     memcpy(mcfg.pmk, w->pmk, sizeof(mcfg.pmk));
-    rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk));
+    if (rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk)) != 0) {
+        g_failed = "the group key";
+        goto fail;
+    }
     mcfg.channel = w->channel;
     mcfg.bw_mhz = w->bw_mhz;
     mcfg.sta_idle_timeout_ms = 15000;
