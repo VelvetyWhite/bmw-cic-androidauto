@@ -199,14 +199,20 @@ static void wpp_rejected(void *user, int reason)
     }
 }
 
-/* Reads the RFCOMM channel and feeds the protocol. */
+/* Reads the RFCOMM channel and feeds the protocol.
+ *
+ * The channel of the projection lives as long as the phone keeps it open, not
+ * as long as the TCP connection of the projection lives: the phone talks to it
+ * over Bluetooth while the projection runs over the network, and the two end
+ * at different times. The reader therefore stops only when the channel itself
+ * ends, so that the phone stays reachable and can be invited again. */
 static void *rfcomm_reader(void *arg)
 {
     struct wl_stream *s = arg;
     uint8_t buf[512];
     for (;;) {
         int n = s->read(s, buf, sizeof buf, 500);
-        if ((g_stop != 0) || (g_conn_end != 0) || (n < 0)) {
+        if ((g_stop != 0) || (n < 0)) {
             break;
         }
         if ((n > 0) && (g_wpp != NULL)) {
@@ -216,6 +222,11 @@ static void *rfcomm_reader(void *arg)
                 LOGW(TAG, "the phone sent something the protocol does not understand");
                 break;
             }
+        }
+        if (g_wpp != NULL) {
+            /* The protocol waits for the phone: the read times out every now
+             * and then, and the wait has to end some way. */
+            aa_wpp_tick(g_wpp);
         }
     }
     LOGI(TAG, "the Bluetooth link with the phone is gone");
@@ -482,8 +493,10 @@ int main(int argc, char **argv)
         }
         g_sock = fd;
         link_reset();
+        /* The connection has ten seconds to live: the frames of the session are
+         * small and often, and Nagle would hold them back. */
+        wl_sock_tcp_tune(fd);
         LOGI(TAG, "the phone is on the line");
-        link_state(AA_WLAN_PHONE_IN);
         g_link->peer_ip = 0;
         g_conn_end = 0;
         have_t1 = (pthread_create(&t1, NULL, sock_to_session, 0) == 0);
@@ -491,7 +504,27 @@ int main(int argc, char **argv)
         if (!have_t1 || !have_t2) {
             LOGE(TAG, "cannot start the threads of the connection");
             g_conn_end = 1;
+            if (g_link != NULL) {
+                snprintf(g_link->fail, sizeof g_link->fail,
+                         "the threads of the connection did not start");
+            }
+            link_state(AA_WLAN_FAILED);
+            if (g_sock >= 0) {
+                wl_sock_shutdown(g_sock);
+                wl_sock_close(g_sock);
+                g_sock = -1;
+            }
+            if (have_t1) {
+                pthread_join(t1, NULL);
+            }
+            if (have_t2) {
+                pthread_join(t2, NULL);
+            }
+            continue;
         }
+        /* The state comes after the threads: a session that finds the phone on
+         * the line must find the pumps that carry its bytes. */
+        link_state(AA_WLAN_PHONE_IN);
         /* Wait for the phone to go. Only the helper writes the state: the session
          * does not know whether the phone is still on the line. */
         while ((g_link->state == AA_WLAN_PHONE_IN) && (g_stop == 0)) {

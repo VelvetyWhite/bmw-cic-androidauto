@@ -30,8 +30,9 @@
  *
  * The field numbers inside the messages are the other half of it: the analyses
  * disagree there, one set for the phones of the 16.x generation and one for
- * the newer ones.  The numbers below are the newer set; the older one is a
- * #define away. */
+ * the newer ones.  The numbers below are the ones the schema of the phone
+ * itself and the head units that work in the field agree on; the older set
+ * shifts every field by one and is a #define away. */
 enum {
     WPP_WIFI_START_REQUEST = 1,
     WPP_WIFI_INFO_REQUEST = 2,        /* deprecated */
@@ -46,8 +47,10 @@ enum {
     WPP_WIFI_SETUP_INFO = 11,
 };
 
-/* The channel type of the request: the access point is 5 GHz only. */
-#define WPP_CHANNEL_5GHZ_ONLY 1
+/* The protocol version the head unit announces. The head unit that works in the
+ * field announces 6.0, and the phone takes anything from 4 up. */
+#define WPP_VERSION_MAJOR 6
+#define WPP_VERSION_MINOR 0
 
 /* The state of the projection: the phone understands 0 (success) and the
  * negative numbers for the failures. */
@@ -58,6 +61,13 @@ enum {
 
 /* The TCP port the phone connects to for the projection. */
 #define WPP_PROJECTION_PORT 5277
+
+/* How long the head unit waits for the first word of the phone before it says
+ * where its server is anyway. The phone answers the version request at once;
+ * the wait is for the phone that does not. */
+#ifndef WPP_VERSION_TIMEOUT_MS
+#define WPP_VERSION_TIMEOUT_MS 10000
+#endif
 
 struct aa_wpp;
 
@@ -93,6 +103,11 @@ int aa_wpp_start(struct aa_wpp *w);
 /* Feeds bytes received from the phone. Returns the number of bytes taken, or
  * < 0 on a protocol error. A frame may be split over several calls. */
 int aa_wpp_feed(struct aa_wpp *w, const uint8_t *b, size_t n);
+
+/* Tells the protocol that time has passed. The endpoint and the credentials go
+ * out when the phone has said something, or when it stays quiet for too long.
+ * Call it from the thread that reads the channel. */
+void aa_wpp_tick(struct aa_wpp *w);
 
 /* Whether the setup information has gone out and the phone has answered. */
 int aa_wpp_is_ready(const struct aa_wpp *w);

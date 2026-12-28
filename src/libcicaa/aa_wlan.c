@@ -203,6 +203,17 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
             close(fd);
             return -1;
         }
+        if (h->state == AA_WLAN_PHONE_OUT) {
+            /* The phone was on the line and left: it does not come back on its
+             * own, and waiting for it would only hide what happened. */
+            if (lg != NULL) {
+                lg("wlan: the phone has gone");
+            }
+            free(c);
+            munmap(p, AA_WLAN_BYTES);
+            close(fd);
+            return -1;
+        }
         if (now_ms() >= end) {
             if (lg != NULL) {
                 lg("wlan: no phone on the wireless link");

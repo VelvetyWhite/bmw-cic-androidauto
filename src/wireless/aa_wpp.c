@@ -4,10 +4,11 @@
  * The head unit sends three messages and answers one:
  *
  *   1. WifiVersionRequest   when the RFCOMM connection is up
- *   2. WifiSetupInfo        when the phone answered the version request: the
- *                           credentials of the access point and the address of
- *                           the projection endpoint
- *   3. WifiStartRequest     the same endpoint, for the older phone versions
+ *   2. WifiSetupInfo        when the phone has said something: the credentials
+ *                           of the access point and the address of the
+ *                           projection endpoint
+ *   3. WifiStartRequest     the same endpoint, in the message the phone reads
+ *                           after the credentials
  *   4. WifiPingResponse     for every ping of the phone
  *
  * The messages are protocol buffers. The code below writes the few fields that
@@ -19,6 +20,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "wl_log.h"
 
@@ -264,6 +266,7 @@ struct aa_wpp {
     uint8_t rx[WPP_RX_MAX]; /* the bytes of a frame that did not fit in one read */
     size_t rx_n;
     int version_status;   /* what the phone answered: 0 is success */
+    int64_t deadline;     /* when the phone should have said something, in ms */
 };
 
 struct aa_wpp *aa_wpp_create(const struct aa_wpp_cfg *cfg)
@@ -291,45 +294,69 @@ int aa_wpp_is_ready(const struct aa_wpp *w)
     return (w != NULL) && (w->state == WPP_STATE_READY);
 }
 
-/* Sends one frame: the length, the type and the payload. */
+/* The clock of the protocol, in milliseconds. */
+static int64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Sends one frame: the length, the type and the payload. The whole frame goes
+ * out in one write, so that it leaves as one RFCOMM packet: the phone reads
+ * the length and the type of a frame from the bytes of a single packet, and a
+ * frame that arrives in two is a frame it cannot read. */
 static int wpp_send(struct aa_wpp *w, uint16_t type, const struct pb *msg)
 {
-    uint8_t hdr[4];
+    uint8_t frame[WPP_MAX_PAYLOAD + 4];
+    size_t total;
     int rc;
     if (!w->cfg.send) {
         return -1;
     }
-    hdr[0] = (uint8_t)(msg->n >> 8);
-    hdr[1] = (uint8_t)msg->n;
-    hdr[2] = (uint8_t)(type >> 8);
-    hdr[3] = (uint8_t)type;
-    rc = w->cfg.send(w->cfg.user, hdr, sizeof hdr);
-    if (rc == (int)sizeof hdr && msg->n) {
-        rc = w->cfg.send(w->cfg.user, msg->b, msg->n);
+    if (msg->n > WPP_MAX_PAYLOAD) {
+        LOGE(TAG, "the message of type %u is too long: %u bytes", (unsigned)type,
+             (unsigned)msg->n);
+        return -1;
     }
-    if (rc < 0) {
-        LOGE(TAG, "cannot send the message of type %u", type);
+    total = 4u + msg->n;
+    frame[0] = (uint8_t)(msg->n >> 8);
+    frame[1] = (uint8_t)msg->n;
+    frame[2] = (uint8_t)(type >> 8);
+    frame[3] = (uint8_t)type;
+    if (msg->n > 0) {
+        memcpy(frame + 4, msg->b, msg->n);
+    }
+    rc = w->cfg.send(w->cfg.user, frame, total);
+    if ((rc < 0) || ((size_t)rc != total)) {
+        LOGE(TAG, "cannot send the message of type %u", (unsigned)type);
         return -1;
     }
     return 0;
 }
 
-/* The version request: what the head unit speaks and on which channels. */
+/* The version request: what the head unit speaks and on which channels.
+ *
+ * The message carries the version and the channel the access point runs on,
+ * in MHz. The phone matches that against its own Wi-Fi and answers -8 (no
+ * supported channels) when it cannot.
+ *
+ * The band is not named in a field of its own: the two analyses of the
+ * protocol number that field differently, so a value we send can mean one
+ * band to one phone and something else to another. The channel in MHz says
+ * the same thing without the ambiguity, and the head unit that works in the
+ * field sends it that way too. */
 static int wpp_send_version_request(struct aa_wpp *w)
 {
     struct pb msg;
     int rc;
     memset(&msg, 0, sizeof msg);
-    pb_int32(&msg, 1, 1); /* major version */
-    pb_int32(&msg, 2, 0); /* minor version */
-    pb_int32(&msg, 3, WPP_CHANNEL_5GHZ_ONLY); /* the channel type we offer */
-    {   /* who we are: the phone shows the head unit in its list */
-        struct pb hu;
-        memset(&hu, 0, sizeof hu);
-        pb_string(&hu, 1, "BMW");
-        pb_string(&hu, 2, "CIC HIGH");
-        pb_msg(&msg, 5, &hu);
-        pb_free(&hu);
+    pb_int32(&msg, 1, WPP_VERSION_MAJOR); /* major version */
+    pb_int32(&msg, 2, WPP_VERSION_MINOR); /* minor version */
+    /* The channel we offer, in MHz. */
+    if (w->cfg.channel > 0) {
+        uint32_t mhz = 5000u + 5u * (uint32_t)w->cfg.channel;
+        pb_int32(&msg, 4, (int32_t)mhz);
     }
     rc = wpp_send(w, WPP_WIFI_VERSION_REQUEST, &msg);
     pb_free(&msg);
@@ -375,6 +402,57 @@ static int wpp_send_info_response(struct aa_wpp *w)
     return rc;
 }
 
+/* The setup information: the credentials of the network and the endpoint of
+ * the projection, in one message. This is the newer way of saying it: the
+ * phone waits for it instead of asking for the credentials.
+ *
+ * The fields are the ones the phone of the 17.3 generation reads:
+ *   1 major version, 2 minor version, 3 the setup token, 4 the endpoint
+ *   (1 the address, 2 the port), 5 the network (1 the name, 2 the address
+ *   of the access point, 3 the passphrase, 4 the security mode, 6 the
+ *   channels we support).
+ *
+ * The phone of the 16.x generation reads the network in the other message
+ * (the info response), which we send as well, so that both find what they
+ * expect. */
+static int wpp_send_setup_info(struct aa_wpp *w)
+{
+    struct pb msg;
+    struct pb net;
+    struct pb ep;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    memset(&net, 0, sizeof net);
+    memset(&ep, 0, sizeof ep);
+    pb_int32(&msg, 1, WPP_VERSION_MAJOR);
+    pb_int32(&msg, 2, WPP_VERSION_MINOR);
+    if (w->cfg.ip_address != NULL) {
+        pb_string(&ep, 1, w->cfg.ip_address);
+    }
+    pb_int32(&ep, 2, (int32_t)(w->cfg.port ? w->cfg.port : WPP_PROJECTION_PORT));
+    pb_msg(&msg, 4, &ep);
+    if (w->cfg.ssid != NULL) {
+        pb_string(&net, 1, w->cfg.ssid);
+    }
+    if (w->cfg.bssid != NULL) {
+        pb_string(&net, 2, w->cfg.bssid);
+    }
+    if (w->cfg.passphrase != NULL) {
+        pb_string(&net, 3, w->cfg.passphrase);
+    }
+    pb_int32(&net, 4, WPP_SECURITY_WPA2_PERSONAL);
+    if (w->cfg.channel > 0) {
+        uint32_t mhz = 5000u + 5u * (uint32_t)w->cfg.channel;
+        pb_int32(&net, 6, (int32_t)mhz);
+    }
+    pb_msg(&msg, 5, &net);
+    rc = wpp_send(w, WPP_WIFI_SETUP_INFO, &msg);
+    pb_free(&net);
+    pb_free(&ep);
+    pb_free(&msg);
+    return rc;
+}
+
 /* The start response: the endpoint the phone has to dial and the state. The
  * head unit sends it; the phone may send one too, and may send an empty start
  * request instead of waiting for ours. */
@@ -408,6 +486,26 @@ static int wpp_send_ping_response(struct aa_wpp *w, const uint8_t *payload, size
 }
 
 /* What the phone said. */
+/* The endpoint and the credentials go out: the phone has to know where to
+ * dial and which network to join. They wait for the phone to say something,
+ * because the phone reads them in the order of its own phases: the version
+ * exchange comes first, the credentials and the endpoint after it. A phone that
+ * stays quiet does not get them for ever: the tick sends them when the wait
+ * is over. */
+static void wpp_send_setup(struct aa_wpp *w)
+{
+    if (w->state != WPP_STATE_VERSION_SENT) {
+        return;
+    }
+    if (wpp_send_setup_info(w) != 0) {
+        LOGW(TAG, "the setup information could not be sent");
+    }
+    if (wpp_send_start_request(w) != 0) {
+        LOGW(TAG, "the start request could not be sent");
+    }
+    w->state = WPP_STATE_SETUP_SENT;
+}
+
 static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *payload, size_t len)
 {
     struct pbr r;
@@ -485,20 +583,18 @@ static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *paylo
         }
     }
 
-    /* What to answer next. */
+    /* What to answer next.
+     *
+     * The order the head units that work in the field agree on: the version
+     * request goes out first, and the endpoint and the credentials follow when
+     * the phone has said something. The phone asks for the credentials (the
+     * older phones) or waits for them in the setup information (the newer
+     * ones); we send both, so either phone finds what it expects. */
     if ((type == WPP_WIFI_VERSION_RESPONSE) && (w->state == WPP_STATE_VERSION_SENT)) {
         if (w->version_status != 0) {
             LOGW(TAG, "the phone does not accept this version: status %d", w->version_status);
-            return;
         }
-        LOGI(TAG, "the phone answered the version request: sending the start request");
-        w->state = WPP_STATE_SETUP_SENT;
-        /* The start request: the endpoint the phone has to dial. The phone
-         * answers with its own start response, or asks for the credentials of
-         * the network first. */
-        if (wpp_send_start_request(w) != 0) {
-            return;
-        }
+        wpp_send_setup(w);
     } else if ((type == WPP_WIFI_START_RESPONSE) && (w->state != WPP_STATE_READY)) {
         LOGI(TAG, "the phone is ready");
         w->state = WPP_STATE_READY;
@@ -506,7 +602,9 @@ static void wpp_on_message(struct aa_wpp *w, uint16_t type, const uint8_t *paylo
             w->cfg.on_ready(w->cfg.user);
         }
     } else {
-        /* nothing else to answer */
+        /* The phone has said something else: it is there, so the endpoint and
+         * the credentials can go out. */
+        wpp_send_setup(w);
     }
 }
 
@@ -520,7 +618,20 @@ int aa_wpp_start(struct aa_wpp *w)
         return -1;
     }
     w->state = WPP_STATE_VERSION_SENT;
+    w->deadline = mono_ms() + WPP_VERSION_TIMEOUT_MS;
     return 0;
+}
+
+void aa_wpp_tick(struct aa_wpp *w)
+{
+    if ((w == NULL) || (w->state != WPP_STATE_VERSION_SENT)) {
+        return;
+    }
+    if (mono_ms() < w->deadline) {
+        return;
+    }
+    LOGW(TAG, "the phone says nothing about the version: sending the setup anyway");
+    wpp_send_setup(w);
 }
 
 int aa_wpp_feed(struct aa_wpp *w, const uint8_t *b, size_t n)

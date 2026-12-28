@@ -1614,6 +1614,20 @@ static volatile int g_clamp = -1, g_clamp_read = 0;
 static void clamp_read();
 static void aux_tick() {
     if (g_wlan_state_new) { g_wlan_state_new = 0; wlan_ui_refresh(); }
+    /* The phone is on the line and waits for the session to answer it: it opens
+     * the connection by itself, as soon as it has the access point, and gives
+     * the head unit about ten seconds before it goes. The session has to be
+     * running now, or the phone goes and the projection never starts. The
+     * Connect button still works: it brings the running session back.
+     *
+     * The start is not the one of the autoconnect: that one belongs to the
+     * cable and to its marks, and a wireless session that ends would clear
+     * them. */
+    if ((g_wlan_state == AA_WLAN_PHONE_IN) && g_app && g_boot_calm &&
+        !g_aa_polling && !g_user_off) {
+        alog("Wi-Fi: the phone is on the line: starting the session");
+        connect_aa(g_app, 0);
+    }
     if (g_auto_unmark) { g_auto_unmark = 0; auto_clear_marks(); }   /* before a new start sets its own mark */
     if (g_clamp_read) { g_clamp_read = 0; g_step = "ignition"; clamp_read(); }
     g_step = "connect";
@@ -1764,6 +1778,7 @@ static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
     long start = mono_ms(); AutoWatch watch; watch.init((unsigned)start); int disp = 0, shown_once = 0, reclaim_armed = 0;
     int find_pid = 0, find_done = 0, who_done = 0;
+    int wlan_tick = 0;   /* the tenths of a second since the phone was last asked for */
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
         if (g_aux_stop) break;
@@ -1802,6 +1817,15 @@ static void* aux_thread(void*) {
                 g_wlan_state = st;
                 g_wlan_state_new = 1;
                 alog_val("Wi-Fi: the state of the helper", (int)st);
+                iba_queue(TASK_AUX);
+            }
+            /* The phone waits on the line for the session to answer it. If the
+             * HMI was busy when it arrived, the start has to be tried again:
+             * the phone gives the head unit about ten seconds. The check goes
+             * on while the phone waits, also when a session runs: the one that
+             * runs may end before the phone gives up. */
+            if ((st == AA_WLAN_PHONE_IN) && (++wlan_tick >= 10)) {
+                wlan_tick = 0;
                 iba_queue(TASK_AUX);
             }
             /* A helper that died leaves the mode on and nothing behind it: the
@@ -2426,6 +2450,10 @@ static void wlan_ui_refresh(void)
             msg[n] = 0;
             show_step(app, msg);
         }
+    } else if ((g_wlan_state == AA_WLAN_RADIO_UP) && !g_aa_polling) {
+        /* The radio is up and the phone has not come yet: the page says so
+         * instead of the words of the last session. */
+        show_step(app, "Waiting for the phone on Wi-Fi");
     }
     status_line(app);
 }

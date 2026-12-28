@@ -20,11 +20,16 @@ code = r"""
 #include <string.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
 #include "aa_wpp.h"
 
 /* The frames the head unit sent. */
 static uint8_t sent[4096];
 static size_t sent_n;
+/* How many writes the frames went out in. A frame that is written in two
+ * pieces leaves as two RFCOMM packets, and the phone reads a frame from the
+ * bytes of one packet: it cannot read a frame that arrives in two. */
+static int writes;
 static int send_cb(void *user, const uint8_t *b, size_t n)
 {
     (void)user;
@@ -32,6 +37,7 @@ static int send_cb(void *user, const uint8_t *b, size_t n)
         return -1;
     memcpy(sent + sent_n, b, n);
     sent_n += n;
+    writes++;
     return (int)n;
 }
 
@@ -40,6 +46,25 @@ static int rejected_calls;
 static int rejected_reason;
 static void on_ready(void *user) { (void)user; ready_calls++; }
 static void on_rejected(void *user, int reason) { (void)user; rejected_calls++; rejected_reason = reason; }
+
+/* Finds the frame of the given type among the ones that went out. */
+static const uint8_t *find_frame(const uint8_t *buf, size_t n, uint16_t type, size_t *plen)
+{
+    size_t off = 0;
+    while (off + 4 <= n) {
+        size_t flen = ((size_t)buf[off] << 8) | buf[off + 1];
+        uint16_t id = (uint16_t)(((unsigned)buf[off + 2] << 8) | buf[off + 3]);
+        if (off + 4 + flen > n) {
+            return NULL;
+        }
+        if (id == type) {
+            *plen = flen;
+            return buf + off + 4;
+        }
+        off += 4 + flen;
+    }
+    return NULL;
+}
 
 /* Builds a frame of the given type with a protobuf payload. */
 static size_t make_frame(uint8_t *out, uint16_t type, const uint8_t *payload, size_t n)
@@ -115,11 +140,55 @@ int main(void)
     w = aa_wpp_create(&cfg);
     assert(w);
 
-    /* 1. The start sends the version request. */
+    /* 1. The start sends the version request, in one write. The endpoint and
+     *    the credentials wait for the phone: it reads them in the order of its
+     *    own phases, and the version exchange comes first. */
     sent_n = 0;
+    writes = 0;
     assert(aa_wpp_start(w) == 0);
     assert(sent_n >= 4);
     assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_VERSION_REQUEST);
+    /* Every frame goes out in one write, so that it leaves as one RFCOMM
+     * packet: the phone reads the length and the type of a frame from the
+     * bytes of a single packet, and a frame that arrives in two is a frame it
+     * cannot read. */
+    {
+        size_t flen = ((size_t)sent[0] << 8) | sent[1];
+        assert(flen + 4 == sent_n);   /* one frame and nothing else */
+        assert(writes == 1);          /* one write per frame */
+    }
+    {
+        size_t plen = ((size_t)sent[0] << 8) | sent[1];
+        assert(plen + 4 <= sent_n);
+        /* The version we announce and the channel we offer are the ones the
+         * phone reads: the version in field 1, the minor in field 2 and the
+         * channel of the access point in field 4, in MHz. The band is not
+         * named in a field of its own: the two analyses of the protocol number
+         * that field differently, so a value we send can mean one band to one
+         * phone and something else to another. */
+        const uint8_t *p = sent + 4;
+        size_t o = 0;
+        unsigned major = 0, minor = 0, mhz = 0;
+        while (o < plen) {
+            uint8_t key = p[o++];
+            uint32_t field = (uint32_t)(key >> 3), wire = (uint32_t)(key & 7);
+            if (wire != 0) { break; }
+            uint64_t v = 0; unsigned shift = 0;
+            for (;;) {
+                uint8_t b = p[o++];
+                v |= (uint64_t)(b & 0x7f) << shift;
+                shift += 7;
+                if (!(b & 0x80)) { break; }
+            }
+            if (field == 1) { major = (unsigned)v; }
+            else if (field == 2) { minor = (unsigned)v; }
+            else if (field == 4) { mhz = (unsigned)v; }
+        }
+        assert(major == WPP_VERSION_MAJOR);
+        assert(minor == WPP_VERSION_MINOR);
+        /* The channel of the access point, in MHz: channel 36 is 5180. */
+        assert(mhz == 5000u + 5u * 36u);
+    }
     /* The numbers are the ones the phone uses on the air: a wrong one makes it
      * ignore every message and hang up on the channel. */
     assert(WPP_WIFI_START_REQUEST == 1);
@@ -131,9 +200,11 @@ int main(void)
     assert(WPP_WIFI_CONNECTION_REJECTION == 10);
     assert(WPP_WIFI_SETUP_INFO == 11);
 
-    /* 2. The phone answers: the start request goes out, with the endpoint the
-     *    phone has to dial. */
+    /* 2. The phone answers the version request. The endpoint and the
+     *    credentials go out then, each in one write: the setup information
+     *    first, then the start request. */
     sent_n = 0;
+    writes = 0;
     n = put_varint(payload, 1, 1);              /* major version */
     n += put_varint(payload + n, 2, 4);         /* minor version */
     n += put_varint(payload + n, 4, 0);         /* the status: success */
@@ -142,26 +213,55 @@ int main(void)
     n = make_frame(frame, WPP_WIFI_VERSION_RESPONSE, payload, n);
     assert(aa_wpp_feed(w, frame, n) == (int)n);
     assert(sent_n > 0);
-    /* the frame out is the start request, with the endpoint */
-    assert(((unsigned)sent[2] << 8 | sent[3]) == WPP_WIFI_START_REQUEST);
     {
-        size_t plen = ((size_t)sent[0] << 8) | sent[1];
-        const uint8_t *p = sent + 4;
+        /* The two frames, in the order they go out. */
+        size_t off = 0;
+        uint16_t ids[2];
+        for (int k = 0; k < 2; k++) {
+            size_t flen = ((size_t)sent[off] << 8) | sent[off + 1];
+            ids[k] = (uint16_t)(((unsigned)sent[off + 2] << 8) | sent[off + 3]);
+            assert(flen + 4 <= sent_n - off);
+            off += 4 + flen;
+        }
+        assert(ids[0] == WPP_WIFI_SETUP_INFO);
+        assert(ids[1] == WPP_WIFI_START_REQUEST);
+        assert(writes == 2);   /* one write per frame */
+    }
+    /* The start request carries the endpoint the phone has to dial. */
+    {
+        size_t plen = 0;
+        const uint8_t *p = find_frame(sent, sent_n, WPP_WIFI_START_REQUEST, &plen);
         size_t o = 0;
         int ip = 0;
+        assert(p != NULL);
         while (o + 2 <= plen) {
             uint32_t key = p[o++];
             uint32_t field = key >> 3, wire = key & 7;
             if (wire == 2) {
                 uint32_t l = p[o++];
-                if (field == 1) ip = (l == 12) && (memcmp(p + o, "192.168.50.1", 12) == 0);
+                if (field == 1) { ip = (l == 12) && (memcmp(p + o, "192.168.50.1", 12) == 0); }
                 o += l;
             } else if (wire == 0) {
-                while (o < plen && (p[o] & 0x80)) o++;
-                if (o < plen) o++;
-            } else break;
+                while (o < plen && (p[o] & 0x80)) { o++; }
+                if (o < plen) { o++; }
+            } else { break; }
         }
         assert(ip);
+    }
+    /* The setup information carries the network and the endpoint as well. */
+    {
+        size_t plen = 0;
+        const uint8_t *p = find_frame(sent, sent_n, WPP_WIFI_SETUP_INFO, &plen);
+        assert(p != NULL);
+        assert(plen > 0);
+    }
+
+    /* 3. The handshake cannot be started twice. */
+    {
+        sent_n = 0;
+        writes = 0;
+        assert(aa_wpp_start(w) != 0);   /* it is already started */
+        assert(sent_n == 0);
     }
 
     /* 3. A ping is answered with the same timestamp. */
@@ -226,6 +326,26 @@ int main(void)
         assert(aa_wpp_feed(w, big, 4) < 0);
     }
 
+    /* 7. A phone that says nothing about the version still gets the endpoint
+     *    and the credentials: they go out when the wait is over. */
+    {
+        struct aa_wpp *q = aa_wpp_create(&cfg);
+        size_t plen = 0;
+        assert(q);
+        sent_n = 0;
+        writes = 0;
+        assert(aa_wpp_start(q) == 0);
+        assert(writes == 1);
+        assert(find_frame(sent, sent_n, WPP_WIFI_SETUP_INFO, &plen) == NULL);
+        aa_wpp_tick(q);   /* the wait is not over yet */
+        assert(find_frame(sent, sent_n, WPP_WIFI_SETUP_INFO, &plen) == NULL);
+        usleep((useconds_t)(WPP_VERSION_TIMEOUT_MS * 1000) + 20000u);
+        aa_wpp_tick(q);
+        assert(find_frame(sent, sent_n, WPP_WIFI_SETUP_INFO, &plen) != NULL);
+        assert(find_frame(sent, sent_n, WPP_WIFI_START_REQUEST, &plen) != NULL);
+        aa_wpp_destroy(q);
+    }
+
     aa_wpp_destroy(w);
     printf("aa_wpp: version request, setup information, ping and answers are right\n");
     return 0;
@@ -242,6 +362,7 @@ def main():
             ["gcc", "-std=gnu99", "-Wall", "-Wextra", "-g", "-O1",
              "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
              "-fno-sanitize-recover=all",
+             "-DWPP_VERSION_TIMEOUT_MS=50",
              "-o", str(exe), str(td / "main.c"),
              str(src / "wireless" / "aa_wpp.c"), str(src / "common" / "wl_log.c"),
              "-I", str(src / "wireless"), "-I", str(src / "common")],
