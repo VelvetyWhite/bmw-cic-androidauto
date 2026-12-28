@@ -156,7 +156,7 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
                 return -1;
             }
             h = (aa_wlan_hdr *)p;
-            if (h->magic == AA_WLAN_LINK_MAGIC) {
+            if (aa_wlan_link_is(p)) {
                 break;
             }
             /* The helper has the file but has not written it yet. */
@@ -173,7 +173,7 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
     }
     if (h->state == AA_WLAN_FAILED) {
         if (lg != NULL) {
-            lg("wlan: the helper gave up: %s", h->fail[0] ? h->fail : "unknown");
+            lg("wlan: the helper gave up (reason %u)", (unsigned)h->reason);
         }
         munmap(p, AA_WLAN_BYTES);
         close(fd);
@@ -196,7 +196,7 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
         }
         if (h->state == AA_WLAN_FAILED) {
             if (lg != NULL) {
-                lg("wlan: the helper gave up: %s", h->fail[0] ? h->fail : "unknown");
+                lg("wlan: the helper gave up (reason %u)", (unsigned)h->reason);
             }
             free(c);
             munmap(p, AA_WLAN_BYTES);
@@ -226,7 +226,6 @@ int aa_wlan_open(aa_log_fn lg, int wait_s, aa_transport_t *t)
         nap_ms(50);
     }
 
-    h->session_taken = 1;
     if (lg != NULL) {
         lg("wlan: the phone is on the line");
     }
@@ -247,7 +246,6 @@ void aa_wlan_close(aa_transport_t *t)
     if (c->h != NULL) {
         /* The state belongs to the helper: only it knows whether the phone is
          * still on the line. The session says that it is done, nothing more. */
-        c->h->session_taken = 0;
         munmap(c->h, AA_WLAN_BYTES);
     }
     if (c->fd >= 0) {

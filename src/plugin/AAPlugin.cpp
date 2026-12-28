@@ -1137,15 +1137,15 @@ static unsigned wlan_helper_state(void)
     if (g_wlan_link == 0) {
         int fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR, AA_WLAN_LINK_MODE);
         if (fd < 0) return 0;
-        void *p = mmap(0, AA_WLAN_BYTES, 0x100 /* QNX PROT_READ */, 1 /* MAP_SHARED */, fd, 0);
+        void *p = mmap(0, AA_WLAN_BYTES, AA_WLAN_PROT_READ, AA_WLAN_MAP_SHARED, fd, 0);
         if (p == (void *)-1) { close(fd); return 0; }
-        aa_wlan_hdr *h = (aa_wlan_hdr *)p;
-        if (h->magic != AA_WLAN_LINK_MAGIC) {
+        /* The mapping holds the file open: the descriptor is not needed. */
+        close(fd);
+        if (!aa_wlan_link_is(p)) {
             munmap(p, AA_WLAN_BYTES);
-            close(fd);
             return 0;                    /* the helper has not written it yet */
         }
-        g_wlan_link = h;
+        g_wlan_link = (aa_wlan_hdr *)p;
     }
     return g_wlan_link->state;
 }
@@ -2432,6 +2432,20 @@ static int wlan_start(void) {
     return 0;
 }
 
+/* Why the helper gave up, in the words of the screen. The helper writes a
+ * number, not a sentence: the text is ours, so that it can be translated. */
+static const char *wlan_fail_text(unsigned reason)
+{
+    switch (reason) {
+    case AA_WLAN_FAIL_NO_DONGLE: return "Wi-Fi: no dongle in the port";
+    case AA_WLAN_FAIL_RADIO:     return "Wi-Fi: the radio did not come up";
+    case AA_WLAN_FAIL_PORT:     return "Wi-Fi: the port could not be opened";
+    case AA_WLAN_FAIL_REFUSED:  return "Wi-Fi: the phone refused the projection";
+    case AA_WLAN_FAIL_THREADS:  return "Wi-Fi: the connection did not start";
+    default: return 0;
+    }
+}
+
 /* The page follows the helper: a helper that gave up says why, so that the
  * reason is on the screen and not only in the log of the helper. */
 static void wlan_ui_refresh(void)
@@ -2439,16 +2453,10 @@ static void wlan_ui_refresh(void)
     bmw::PluginApp *app = g_app;
     if (!app) return;
     if (g_wlan_state == AA_WLAN_FAILED && g_wlan_link != 0) {
-        /* The reason is written by the helper: it is copied with a bound, because
-         * the helper may be writing it right now and this is the HMI thread. */
-        char why[80];
-        copy_str(why, g_wlan_link->fail, sizeof why);
-        if (why[0] != 0) {
-            char msg[128];
-            unsigned n = put_str(msg, 0, "Wi-Fi: ");
-            n = put_str(msg, n, why);
-            msg[n] = 0;
-            show_step(app, msg);
+        /* The reason is a number the helper wrote: the text is ours. */
+        const char *why = wlan_fail_text(g_wlan_link->reason);
+        if (why != 0) {
+            show_step(app, why);
         }
     } else if ((g_wlan_state == AA_WLAN_RADIO_UP) && !g_aa_polling) {
         /* The radio is up and the phone has not come yet: the page says so

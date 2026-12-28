@@ -33,12 +33,25 @@
 /* What the helper is doing. The plugin reads it to show the state and to know
  * when the phone is on the line. */
 enum {
-    AA_WLAN_IDLE = 0,      /* the helper has not started yet */
-    AA_WLAN_STARTING = 1,  /* the dongle is coming up */
-    AA_WLAN_RADIO_UP = 2,  /* the access point is up: the phone may join it */
-    AA_WLAN_PHONE_IN = 3,  /* the phone is on the TCP line: the session may start */
-    AA_WLAN_PHONE_OUT = 4, /* the phone is gone */
-    AA_WLAN_FAILED = 5,    /* the helper gave up: the reason is in fail[] */
+    AA_WLAN_NONE = 0,       /* no helper: the plugin has not seen one yet */
+    AA_WLAN_STARTING = 1,   /* the dongle is coming up */
+    AA_WLAN_RADIO_UP = 2,   /* the access point is up: the phone may join it */
+    AA_WLAN_PHONE_IN = 3,   /* the phone is on the TCP line: the session may start */
+    AA_WLAN_PHONE_OUT = 4,  /* the phone is gone */
+    AA_WLAN_FAILED = 5,     /* the helper gave up: the reason is in reason */
+};
+
+/* Why the helper gave up. The plugin shows it on the screen, so it is a
+ * number: an English string written by the helper would cross the process
+ * boundary into a user interface that is translated. The detail stays in the
+ * log of the helper. */
+enum {
+    AA_WLAN_FAIL_NONE = 0,
+    AA_WLAN_FAIL_NO_DONGLE = 1,   /* no dongle in the port */
+    AA_WLAN_FAIL_RADIO = 2,       /* the radio did not come up */
+    AA_WLAN_FAIL_PORT = 3,        /* the projection endpoint could not listen */
+    AA_WLAN_FAIL_REFUSED = 4,     /* the phone refused the projection */
+    AA_WLAN_FAIL_THREADS = 5,     /* the threads of the connection did not start */
 };
 
 /* One direction: the producer writes at wpos, the consumer reads at rpos. The
@@ -53,15 +66,28 @@ typedef struct {
     uint32_t magic;
     uint32_t size; /* the size of the whole file, the header and the two rings */
     volatile uint32_t state;
-    volatile uint32_t peer_ip; /* the address of the phone, four bytes in network order */
-    volatile uint32_t session_taken; /* the session has taken the link */
-    char fail[96];               /* why the helper gave up */
-    aa_wlan_ring rx;             /* the helper writes, the session reads */
-    aa_wlan_ring tx;             /* the session writes, the helper reads */
+    volatile uint32_t reason; /* why the helper gave up: AA_WLAN_FAIL_* */
+    aa_wlan_ring rx;          /* the helper writes, the session reads */
+    aa_wlan_ring tx;          /* the session writes, the helper reads */
     uint32_t pad[6];
 } aa_wlan_hdr;
 
 #define AA_WLAN_BYTES (sizeof(aa_wlan_hdr) + (2u * AA_WLAN_RING_SIZE))
+
+/* The values the plugin has to write by hand: the QNX 6.3 libc of the target
+ * has no C++ headers, so the plugin cannot include <sys/mman.h> and declares
+ * the calls itself. These are the QNX values: PROT_READ is 0x100 and
+ * MAP_SHARED is 1. */
+#define AA_WLAN_PROT_READ 0x100
+#define AA_WLAN_MAP_SHARED 1
+
+/* Is this mapping the link? A file that is not the link, or one that the
+ * helper has not written yet, is not one. */
+static inline int aa_wlan_link_is(const void *p)
+{
+    const aa_wlan_hdr *h = (const aa_wlan_hdr *)p;
+    return (h != NULL) && (h->magic == AA_WLAN_LINK_MAGIC) && (h->size == AA_WLAN_BYTES);
+}
 
 /* The ring of one direction. The data of the rx ring comes first, then the tx. */
 static inline uint8_t *aa_wlan_rx_data(aa_wlan_hdr *h)

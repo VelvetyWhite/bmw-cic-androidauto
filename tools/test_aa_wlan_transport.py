@@ -168,7 +168,6 @@ int main(void)
         g_h->state = AA_WLAN_PHONE_IN;
         aa_wlan_close(&t);
         assert(g_h->state == AA_WLAN_PHONE_IN);
-        assert(g_h->session_taken == 0);
     }
     /* 7. The helper has not written the link yet: the session waits for it
      *    instead of saying that the phone is not there. */
