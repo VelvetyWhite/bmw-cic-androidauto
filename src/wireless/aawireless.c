@@ -357,6 +357,13 @@ static void *sock_to_session(void *arg)
     for (;;) {
         int n = wl_sock_recv(g_sock, buf, sizeof buf, 500);
         uint32_t off = 0;
+        if ((g_stop != 0) || (g_conn_end != 0)) {
+            /* The connection is over: this thread leaves the socket before it
+             * is closed, so that the socket table of lwIP does not keep a
+             * thread waiting on a socket that is handed to the next
+             * connection. */
+            break;
+        }
         if (n == WL_SOCK_CLOSED) {
             break;
         }
@@ -556,14 +563,16 @@ int main(int argc, char **argv)
             link_state(AA_WLAN_FAILED);
             if (g_sock >= 0) {
                 wl_sock_shutdown(g_sock);
-                wl_sock_close(g_sock);
-                g_sock = -1;
             }
             if (have_t1) {
                 pthread_join(t1, NULL);
             }
             if (have_t2) {
                 pthread_join(t2, NULL);
+            }
+            if (g_sock >= 0) {
+                wl_sock_close(g_sock);
+                g_sock = -1;
             }
             continue;
         }
@@ -583,15 +592,22 @@ int main(int argc, char **argv)
         link_state(AA_WLAN_PHONE_OUT);
         g_conn_end = 1;
         if (g_sock >= 0) {
+            /* The shutdown wakes the thread that waits in select() on the
+             * socket; the socket itself is closed after the threads are gone,
+             * because a socket that is closed while a thread waits on it
+             * stays marked in the socket table of lwIP, and the next
+             * connection then finds the mark there. */
             wl_sock_shutdown(g_sock);
-            wl_sock_close(g_sock);
-            g_sock = -1;
         }
         if (have_t1) {
             pthread_join(t1, NULL);
         }
         if (have_t2) {
             pthread_join(t2, NULL);
+        }
+        if (g_sock >= 0) {
+            wl_sock_close(g_sock);
+            g_sock = -1;
         }
     }
 
