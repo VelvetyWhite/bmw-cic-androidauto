@@ -1622,8 +1622,16 @@ static void aux_tick() {
      *
      * The start is not the one of the autoconnect: that one belongs to the
      * cable and to its marks, and a wireless session that ends would clear
-     * them. */
-    if ((g_wlan_state == AA_WLAN_PHONE_IN) && g_app && g_boot_calm &&
+     * them.
+     *
+     * The boot gate does not hold this start: the gate belongs to the cable,
+     * where the phone waits for as long as it takes, and the wireless phone
+     * gives up after ten seconds. Waiting for the gate there lost the first
+     * connection of every run (car log 2026-12-29: the phone was on the line
+     * at 82.6 s, the gate opened at 92.1 s, and the phone had gone at 92.7 s).
+     * A session that starts too early fails and is tried again; a session that
+     * starts too late never happens. */
+    if ((g_wlan_state == AA_WLAN_PHONE_IN) && g_app &&
         !g_aa_polling && !g_user_off) {
         alog("Wi-Fi: the phone is on the line: starting the session");
         connect_aa(g_app, 0);
