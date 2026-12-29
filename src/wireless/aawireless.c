@@ -357,33 +357,34 @@ static void *sock_to_session(void *arg)
     for (;;) {
         int n = wl_sock_recv(g_sock, buf, sizeof buf, 500);
         uint32_t off = 0;
+        if (n == WL_SOCK_CLOSED) {
+            break;
+        }
+        if (n > 0) {
+            /* What came in is given to the session first: the end of the
+             * connection must not throw away the last bytes of the phone. */
+            while (off < (uint32_t)n) {
+                uint32_t room, chunk, want;
+                want = (uint32_t)n - (uint32_t)off;
+                room = aa_wlan_room(&g_link->rx);
+                while (room == 0) {
+                    if ((g_stop != 0) || (g_conn_end != 0)) {
+                        return 0;
+                    }
+                    wl_nap_ms(2);
+                    room = aa_wlan_room(&g_link->rx);
+                }
+                chunk = (room < want) ? room : want;
+                aa_wlan_ring_write(&g_link->rx, aa_wlan_rx_data(g_link), buf + off, chunk);
+                off += chunk;
+            }
+        }
         if ((g_stop != 0) || (g_conn_end != 0)) {
             /* The connection is over: this thread leaves the socket before it
              * is closed, so that the socket table of lwIP does not keep a
              * thread waiting on a socket that is handed to the next
              * connection. */
             break;
-        }
-        if (n == WL_SOCK_CLOSED) {
-            break;
-        }
-        if (n <= 0) {
-            continue;
-        }
-        while (off < (uint32_t)n) {
-            uint32_t room, chunk, want;
-            want = (uint32_t)n - (uint32_t)off;
-            room = aa_wlan_room(&g_link->rx);
-            while (room == 0) {
-                if ((g_stop != 0) || (g_conn_end != 0)) {
-                    return 0;
-                }
-                wl_nap_ms(2);
-                room = aa_wlan_room(&g_link->rx);
-            }
-            chunk = (room < want) ? room : want;
-            aa_wlan_ring_write(&g_link->rx, aa_wlan_rx_data(g_link), buf + off, chunk);
-            off += chunk;
         }
     }
     LOGI(TAG, "the phone closed the projection connection");
