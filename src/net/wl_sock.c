@@ -279,7 +279,13 @@ void wl_sock_close(int fd)
 
 void wl_sock_tcp_tune(int fd)
 {
-    int on = 1, idle = 10, interval = 3, count = 3;
+    /* The keep-alive: the connection is probed after the idle time, and it is
+     * given up after the interval times the count. These are the numbers the
+     * CarPlay port had (10 s, 3 s, three probes), which reset the phone's
+     * connection after about nineteen seconds, where the AA layer wants sixty
+     * and a graceful goodbye. lwIP has no user timeout of its own, so the
+     * numbers are the whole of it. */
+    int on = 1, idle = 60, interval = 10, count = 3;
     lwip_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
     lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
     lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));

@@ -43,8 +43,9 @@ int wl_sock_sendto(int fd, const void *buf, size_t len, const struct wl_addr *to
 void wl_sock_shutdown(int fd);
 void wl_sock_close(int fd);
 
-/* TCP_NODELAY plus the keep-alive probing DiPlay's TcpLiveness configures
- * (idle 10 s, interval 3 s, 3 probes, 20 s user timeout). */
+/* TCP_NODELAY plus the keep-alive probing (idle 60 s, interval 10 s, three
+ * probes: about ninety seconds of silence before the connection is given up,
+ * which leaves the AA layer its sixty seconds to end the session itself). */
 void wl_sock_tcp_tune(int fd);
 /* Receive buffer for bursty UDP audio. */
 void wl_sock_set_rcvbuf(int fd, int bytes);
