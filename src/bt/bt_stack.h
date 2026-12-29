@@ -49,7 +49,6 @@ void bt_stack_bd_addr(const struct bt_stack *bt, uint8_t out[6]);
 /* Initiates an outgoing ACL + Auth + Encrypt + SDP + RFCOMM connection to the
  * most recently bonded phone (skipping any marked manually disconnected unless
  * force=1). Returns 0 if paging started, -1 if no eligible bonded phone or busy. */
-int bt_stack_page_bonded(struct bt_stack *bt, int force);
 
 /* Drops the active RFCOMM/ACL connection (e.g. after AirPlay iAP2 tunnel is up). */
 void bt_stack_drop_link(struct bt_stack *bt);

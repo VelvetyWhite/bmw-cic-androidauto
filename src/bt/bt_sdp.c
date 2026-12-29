@@ -1,5 +1,5 @@
 /*
- * Minimal Bluetooth SDP server & client for Wireless CarPlay iAP2.
+ * Minimal Bluetooth SDP server for Android Auto and the hands-free profile.
  */
 #include "bt_sdp.h"
 
@@ -13,21 +13,9 @@
 #define SDP_SERVICE_SEARCH_ATTR_REQ 0x06u
 #define SDP_SERVICE_SEARCH_ATTR_RSP 0x07u
 
-#define IAP2_RECORD_HANDLE 0x00010001u
-
-const uint8_t BT_UUID_IAP2_ACCESSORY[16] = {
-    0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa, 0xde,
-    0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xff,
-};
-
-const uint8_t BT_UUID_IAP2_IPHONE[16] = {
-    0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa, 0xde,
-    0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xfe,
-};
-
-/* 4de17a00-52cb-11e6-bdf4-0800200c9a66. The tail is the Bluetooth base UUID,
- * so a search for it may arrive as the full 128 bits or as the short
- * 0x4de17a00. */
+/* 4de17a00-52cb-11e6-bdf4-0800200c9a66. The tail is Microsoft's base, not the
+ * Bluetooth one, so the UUID cannot be shortened to 0x4de17a00: a search for it
+ * arrives as the full 128 bits, which is what the record holds. */
 const uint8_t BT_UUID_AA_ACCESSORY[16] = {
     0x4d, 0xe1, 0x7a, 0x00, 0x52, 0xcb, 0x11, 0xe6,
     0xbd, 0xf4, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66,
@@ -100,20 +88,15 @@ static size_t elem_read(const uint8_t *p, size_t avail, struct elem *e)
     return h + e->len;
 }
 
-/* ---- Our records: Android Auto, iAP2 (as catplay_bt/src/iap2.rs) and Device ID ---- */
+/* ---- Our records: Android Auto, the hands-free profile and Device ID ---- */
 
 #define PNP_RECORD_HANDLE 0x00010002u
 #define AA_RECORD_HANDLE 0x00010003u
 #define HFP_RECORD_HANDLE 0x00010004u
-#define RECORDS 4
-static const uint32_t HANDLES[RECORDS] = {IAP2_RECORD_HANDLE, PNP_RECORD_HANDLE, AA_RECORD_HANDLE,
-                                         HFP_RECORD_HANDLE};
+#define RECORDS 3
+static const uint32_t HANDLES[RECORDS] = {PNP_RECORD_HANDLE, AA_RECORD_HANDLE, HFP_RECORD_HANDLE};
 
 /* Attribute values, each one whole data element. */
-static const uint8_t A_IAP2_CLASS[] = {0x35, 17, 0x1c, 0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa,
-                                       0xde, 0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xff};
-static const uint8_t A_IAP2_PROTO[] = {0x35, 12, 0x35, 3, 0x19, 0x01, 0x00, /* L2CAP */
-                                       0x35, 5, 0x19, 0x00, 0x03, 0x08, BT_SDP_IAP2_SERVER_CH};
 /* The Android Auto service class: the 128 bit UUID of the service, and only
  * it. The phone's stack compares the UUIDs of a record by their length, and a
  * 16 bit one beside the 128 bit one makes it lose the record: the serial port
@@ -142,8 +125,6 @@ static const uint8_t A_HFP_FEATURES[] = {0x09, 0x00, 0x9c};
 static const uint8_t A_HFP_NAME[] = {0x25, 10, 'H', 'a', 'n', 'd', 's', '-', 'F', 'r', 'e', 'e'};
 static const uint8_t A_BROWSE[] = {0x35, 3, 0x19, 0x10, 0x02};
 static const uint8_t A_AVAIL[] = {0x08, 0xff};
-static const uint8_t A_IAP2_PROFILE[] = {0x35, 8, 0x35, 6, 0x19, 0x11, 0x01, 0x09, 0x01, 0x02};
-static const uint8_t A_IAP2_NAME[] = {0x25, 12, 'W', 'i', 'r', 'e', 'l', 'e', 's', 's', ' ', 'i', 'A', 'P'};
 static const uint8_t A_AA_PROFILE[] = {0x35, 8, 0x35, 6, 0x19, 0x11, 0x01, 0x09, 0x01, 0x02};
 static const uint8_t A_AA_NAME[] = {0x25, 12, 'A', 'n', 'd', 'r', 'o', 'i', 'd', ' ', 'A', 'u', 't', 'o'};
 static const uint8_t A_PNP_CLASS[] = {0x35, 3, 0x19, 0x12, 0x00};
@@ -161,10 +142,6 @@ struct attr {
     size_t len;
 };
 #define A(id, v) {id, v, sizeof(v)}
-static const struct attr IAP2_ATTRS[] = {
-    A(0x0001, A_IAP2_CLASS), A(0x0004, A_IAP2_PROTO),   A(0x0005, A_BROWSE),
-    A(0x0008, A_AVAIL),      A(0x0009, A_IAP2_PROFILE), A(0x0100, A_IAP2_NAME),
-};
 static const struct attr PNP_ATTRS[] = {
     A(0x0001, A_PNP_CLASS),   A(0x0005, A_BROWSE),      A(0x0009, A_PNP_PROFILE),
     A(0x0200, A_PNP_SPEC),    A(0x0201, A_PNP_VENDOR),  A(0x0202, A_PNP_PRODUCT),
@@ -196,9 +173,8 @@ static int attr_wanted(const struct elem *ids, uint16_t id)
 }
 
 /* The attributes of every record, and how many there are. */
-static const struct attr *const TABLES[RECORDS] = {IAP2_ATTRS, PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
+static const struct attr *const TABLES[RECORDS] = {PNP_ATTRS, AA_ATTRS, HFP_ATTRS};
 static const size_t COUNTS[RECORDS] = {
-    sizeof(IAP2_ATTRS) / sizeof(IAP2_ATTRS[0]),
     sizeof(PNP_ATTRS) / sizeof(PNP_ATTRS[0]),
     sizeof(AA_ATTRS) / sizeof(AA_ATTRS[0]),
     sizeof(HFP_ATTRS) / sizeof(HFP_ATTRS[0]),
@@ -497,74 +473,6 @@ size_t bt_sdp_server_handle(const uint8_t *req, size_t req_len, uint8_t *out, si
     return o;
 }
 
-/* Asks a peer for the RFCOMM channel of one of its services: the head unit
- * does it with the hands-free service of the phone, so that the phone notices
- * that the head unit is there. */
-size_t bt_sdp_client_build_u16_req(uint16_t tid, uint8_t *out, size_t out_cap, uint16_t uuid)
-{
-    size_t o = 5;
-    if (!out || out_cap < 40)
-        return 0;
-
-    /* ServiceSearchPattern: DES { UUID16(uuid) } */
-    out[o++] = 0x35;
-    out[o++] = 3;
-    out[o++] = 0x19;
-    put_be16(out + o, uuid);
-    o += 2;
-
-    /* MaximumAttributeByteCount */
-    put_be16(out + o, 512);
-    o += 2;
-
-    /* AttributeIDList: DES { uint16 0x0004 (ProtocolDescriptorList) } */
-    out[o++] = 0x35;
-    out[o++] = 3;
-    out[o++] = 0x09;
-    put_be16(out + o, 0x0004);
-    o += 2;
-
-    /* ContinuationState = 0 */
-    out[o++] = 0;
-
-    out[0] = SDP_SERVICE_SEARCH_ATTR_REQ;
-    put_be16(out + 1, tid);
-    put_be16(out + 3, (uint16_t)(o - 5));
-    return o;
-}
-
-size_t bt_sdp_client_build_iap2_req(uint16_t tid, uint8_t *out, size_t out_cap)
-{
-    size_t o = 5;
-    if (!out || out_cap < 40)
-        return 0;
-
-    /* ServiceSearchPattern: DES { UUID128(BT_UUID_IAP2_IPHONE) } */
-    out[o++] = 0x35;
-    out[o++] = 17;
-    out[o++] = 0x1c;
-    memcpy(out + o, BT_UUID_IAP2_IPHONE, 16);
-    o += 16;
-
-    /* MaximumAttributeByteCount */
-    put_be16(out + o, 512);
-    o += 2;
-
-    /* AttributeIDList: DES { uint16 0x0004 (ProtocolDescriptorList) } */
-    out[o++] = 0x35;
-    out[o++] = 3;
-    out[o++] = 0x09;
-    put_be16(out + o, 0x0004);
-    o += 2;
-
-    /* ContinuationState = 0 */
-    out[o++] = 0;
-
-    out[0] = SDP_SERVICE_SEARCH_ATTR_REQ;
-    put_be16(out + 1, tid);
-    put_be16(out + 3, (uint16_t)(o - 5));
-    return o;
-}
 
 /* Recursively scans SDP Data Elements for DES { UUID16(0x0003), uint8(ch) }. */
 static int scan_rfcomm_ch(const uint8_t *p, size_t len)

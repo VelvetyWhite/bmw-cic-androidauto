@@ -62,15 +62,10 @@
 #define HCI_EVT_USER_CFM_REQ 0x33u
 #define HCI_EVT_SSP_COMPLETE 0x36u
 
-/* The phone opens the projection itself after pairing, or we do: this long after
- * the link is encrypted, then again.  What we do is connect to the hands-free
- * service of the phone: that is what makes the phone notice the head unit. */
-#define POKE_AFTER_MS 3000
-#define POKE_AGAIN_MS 5000
-#define POKE_TRIES 4
-#define PAGE_AGAIN_MS 4000      /* a call that failed is made again: the first PAGE_OFTEN times after this, then */
-#define PAGE_SELDOM_MS 30000    /* after this. The phone may be away, or still hold a link that we lost. */
-#define PAGE_OFTEN 8
+/* The phone opens the projection itself after pairing: it dials the Android
+ * Auto channel and the hands-free one of the head unit. The head unit does not
+ * dial the phone: that was CarPlay's way of waking an iPhone, and in Android
+ * Auto the phone notices the head unit on its own. */
 
 struct bt_bond {
     uint8_t addr[6]; /* MSB first (AA:BB:CC:DD:EE:FF) */
@@ -121,10 +116,6 @@ struct bt_stack {
     uint8_t rfcomm_channel;   /* the RFCOMM channel the phone opened */
     uint16_t sdp_tid;
     int target_rfcomm_ch;
-    int64_t poke_at; /* when to look for the phone's hands-free service, 0: not */
-    int poke_tries;
-    int64_t page_at; /* when to call the phone again, 0: not */
-    int page_fails, page_force;
 
     /* Held for all of the above: the event and ACL threads, and whoever writes to the RFCOMM stream. Recursive: an
      * incoming frame's answer is sent from inside its handler. It also keeps ACL writes one at a time. */
@@ -410,7 +401,6 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, unsigned chann
 {
     struct bt_stack *bt = user;
     bt->rfcomm_handed_out = 1;
-    bt->poke_at = 0;
     bt->rfcomm_channel = (uint8_t)channel;
     if (bt->cfg.on_rfcomm_ready)
         bt->cfg.on_rfcomm_ready(bt->cfg.user, stream, bt->peer_mac, channel);
@@ -426,24 +416,13 @@ static void on_rfcomm_closed(void *user)
 static void on_l2cap_open(void *user, uint16_t lcid, uint16_t psm, int initiator)
 {
     struct bt_stack *bt = user;
-    if (psm == BT_L2CAP_PSM_SDP && initiator) {
-        uint8_t req[64];
-        bt->sdp_cid = lcid;
-        /* The phone's hands-free service: connecting to it is what makes the
-         * phone notice that the head unit is there. */
-        size_t n = bt_sdp_client_build_u16_req(++bt->sdp_tid, req, sizeof(req), BT_UUID_HFP_AG);
-        if (n > 0) {
-            LOGI(TAG, "asking the phone for its hands-free service");
-            (void)bt_l2cap_send(bt->l2cap, lcid, req, n);
-        }
-    } else if (psm == BT_L2CAP_PSM_RFCOMM) {
+    if (psm == BT_L2CAP_PSM_RFCOMM) {
         struct bt_rfcomm_ops rops;
         rops.tx = rfcomm_l2cap_tx;
         rops.on_ready = on_rfcomm_ready;
         rops.on_closed = on_rfcomm_closed;
         rops.user = bt;
         rfcomm_drop(bt);
-        bt->poke_at = 0;
         bt->rfcomm_cid = lcid;
         bt->rfcomm = bt_rfcomm_create(initiator, &rops);
         if (bt->rfcomm && initiator && bt->target_rfcomm_ch > 0) {
@@ -521,8 +500,6 @@ static void reset_link_state(struct bt_stack *bt)
     bt->sdp_cid = 0;
     bt->rfcomm_cid = 0;
     bt->target_rfcomm_ch = 0;
-    bt->poke_at = 0;
-    bt->poke_tries = 0;
     bt->reass_len = 0;
     bt->reass_need = 0;
     rfcomm_drop(bt);
@@ -614,12 +591,8 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
             LOGW(TAG, "BT connection failed (status=0x%02x)", (unsigned)status);
             if (!bt->connected)
                 bt->outgoing = 0;
-            if (ours && !bt->connected)
-                bt->page_at = mono_ms() + (++bt->page_fails <= PAGE_OFTEN ? PAGE_AGAIN_MS : PAGE_SELDOM_MS);
             return;
         }
-        bt->page_at = 0;
-        bt->page_fails = 0;
         LOGI(TAG, "BT ACL connected handle=0x%04x (%s)", (unsigned)handle,
              bt->outgoing ? "outgoing" : "incoming");
         bt->connected = 1;
@@ -664,8 +637,6 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         uint16_t handle = le16(p + 1) & 0x0fffu;
         if (status == 0 && p[3] != 0 && bt->connected && handle == bt->acl_handle && bt->l2cap) {
             LOGI(TAG, "BT link encrypted (handle=0x%04x)", (unsigned)handle);
-            if (!bt->rfcomm) /* our own connection: now; the phone's: it may open its own */
-                bt->poke_at = mono_ms() + (bt->outgoing ? 0 : POKE_AFTER_MS);
         } else {
             LOGW(TAG, "BT encryption change: status=0x%02x on=%u", (unsigned)status, (unsigned)p[3]);
         }
@@ -722,8 +693,6 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         if (op == HCI_OP_CREATE_CONN && st != 0) {
             bt->paging = 0;
             bt->outgoing = 0;
-            if (!bt->connected)
-                bt->page_at = mono_ms() + PAGE_AGAIN_MS;
         }
     }
 }
@@ -774,22 +743,6 @@ static void handle_acl_rx(struct bt_stack *bt, const uint8_t *pkt, size_t len)
     }
 }
 
-/* Connects to the hands-free service of the phone when it is time: the phone's
- * SDP is asked for its channel (on_l2cap_data goes on). */
-static void poke_tick(struct bt_stack *bt)
-{
-    int64_t now = mono_ms();
-    if (!bt->poke_at || now < bt->poke_at || !bt->connected || !bt->l2cap || bt->rfcomm)
-        return;
-    if (++bt->poke_tries > POKE_TRIES) {
-        LOGW(TAG, "the phone's hands-free service did not open in %d tries", POKE_TRIES);
-        bt->poke_at = 0;
-        return;
-    }
-    bt->poke_at = now + POKE_AGAIN_MS;
-    (void)bt_l2cap_connect(bt->l2cap, BT_L2CAP_PSM_SDP);
-}
-
 static void *evt_thread_main(void *arg)
 {
     struct bt_stack *bt = arg;
@@ -803,11 +756,6 @@ static void *evt_thread_main(void *arg)
         pthread_mutex_lock(&bt->link_lock);
         if (n > 0)
             handle_hci_event(bt, buf, (size_t)n);
-        poke_tick(bt);
-        if (bt->page_at && !bt->stop && mono_ms() >= bt->page_at) {
-            bt->page_at = 0;
-            (void)bt_stack_page_bonded(bt, bt->page_force);
-        }
         pthread_mutex_unlock(&bt->link_lock);
     }
     return NULL;
@@ -899,10 +847,16 @@ static int hci_init_controller(struct bt_stack *bt)
      * one, the major device class (bits 8 to 12) in the second, the major
      * service classes in the third.
      *
-     * The minor class is 0x08, Car Audio, and the major is Audio/Video. It was
-     * 0x02, Hands-free: the phone showed a headset icon, and the Android Auto
-     * app of the phone looks for a car. The Audio service class is set, so the
-     * phone pairs the device as an audio device. */
+     * The minor class is 0x08 and the major is Audio/Video, with the Audio
+     * service class set, so the phone pairs the device as an audio device. It
+     * was 0x02, Hands-free: the phone showed a headset icon, and the Android
+     * Auto app of the phone looks for a car.
+     *
+     * 0x08 under Audio/Video is the wearable headset device in the assigned
+     * numbers; car audio is 0x0E, which would be the octets 0x38, 0x04, 0x20.
+     * These are the octets a working head unit sends (LIVI sends the same
+     * three), and the phone of the car test pairs and runs a full session with
+     * them, so the value stays and only the naming was wrong. */
     uint8_t cod[3] = {0x20, 0x04, 0x20};
     (void)hci_cmd_sync(bt, HCI_OP_WRITE_CLASS_OF_DEV, cod, sizeof(cod), rp, sizeof(rp), 2000);
 
@@ -1011,7 +965,6 @@ void bt_stack_stop(struct bt_stack *bt)
     if (!bt)
         return;
     pthread_mutex_lock(&bt->link_lock);
-    bt->page_at = 0;
     pthread_mutex_unlock(&bt->link_lock);
     bt_stack_drop_link(bt);
     /* The reset must not overtake the goodbye: a phone that still holds this link refuses the next call (0x0b) until
@@ -1052,44 +1005,6 @@ void bt_stack_bd_addr(const struct bt_stack *bt, uint8_t out[6])
         memcpy(out, bt->bd_addr, 6);
 }
 
-int bt_stack_page_bonded(struct bt_stack *bt, int force)
-{
-    uint8_t target[6];
-    int found = 0;
-    if (!bt || bt->connected || bt->paging)
-        return -1;
-    pthread_mutex_lock(&bt->lock);
-    bt->page_force = force;
-    for (int n = 0; n < bt->nbonds && !found; n++) { /* each phone in turn, when the one before did not answer */
-        int i = (n + bt->page_fails) % bt->nbonds;
-        if (!force && bt->bonds[i].manual_disconnect)
-            continue;
-        memcpy(target, bt->bonds[i].addr, 6);
-        found = 1;
-    }
-    pthread_mutex_unlock(&bt->lock);
-    if (!found)
-        return -1;
-
-    uint8_t p[13];
-    bd_to_le(target, p);
-    p[6] = 0x18; /* DM1/DH1/DM3/DH3/DM5/DH5 packet types */
-    p[7] = 0xcc;
-    p[8] = 0x02; /* Page Scan Repetition Mode R2 */
-    p[9] = 0x00; /* Reserved */
-    p[10] = 0x00;
-    p[11] = 0x00; /* Clock offset */
-    p[12] = 0x01; /* Allow role switch */
-    bt->paging = 1;
-    bt->outgoing = 1;
-    LOGI(TAG, "paging the bonded iPhone");
-    if (hci_send_cmd(bt, HCI_OP_CREATE_CONN, p, sizeof(p)) != 0) {
-        bt->paging = 0;
-        bt->outgoing = 0;
-        return -1;
-    }
-    return 0;
-}
 
 void bt_stack_drop_link(struct bt_stack *bt)
 {

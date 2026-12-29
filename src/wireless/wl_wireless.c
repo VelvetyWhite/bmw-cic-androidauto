@@ -889,11 +889,6 @@ const char *wl_wireless_ipv6(const struct wl_wireless *w)
 }
 int wl_wireless_channel(const struct wl_wireless *w) { return w ? (int)w->channel : 36; }
 
-int wl_wireless_page_phone(struct wl_wireless *w, int force)
-{
-    return (w && w->bt) ? bt_stack_page_bonded(w->bt, force) : -1;
-}
-
 void wl_wireless_drop_bt(struct wl_wireless *w)
 {
     if (w && w->bt)

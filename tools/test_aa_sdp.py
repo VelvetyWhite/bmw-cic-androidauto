@@ -349,9 +349,10 @@ int main(void)
     assert(has_bytes(rsp, rl, want_proto, sizeof want_proto));
     static const uint8_t want_l2cap[] = {0x19, 0x01, 0x00};
     assert(has_bytes(rsp, rl, want_l2cap, sizeof want_l2cap));
-    assert(BT_SDP_AA_SERVER_CH != BT_SDP_IAP2_SERVER_CH);
 
-    /* 3. The iAP2 record must still be found by its own UUID. */
+    /* 3. The iAP2 record must not be found: the head unit is an Android Auto
+     *    accessory, and an iPhone that pairs with it must not find a CarPlay
+     *    accessory on a channel where nothing answers. */
     n = build_search(req, IAP2_UUID, 0x0003);
     rl = bt_sdp_server_handle(req, n, rsp, sizeof rsp);
     assert(rl > 0);
@@ -360,7 +361,7 @@ int main(void)
     for (uint32_t i = 0; i < nh; i++)
         if (handles[i] == IAP2_HANDLE)
             found = 1;
-    assert(found);
+    assert(!found);
 
     /* 4. A search for the Android Auto UUID must not return the iAP2 record: the
      *    phone would then connect to a service that speaks iAP2, not Android Auto. */
@@ -394,20 +395,6 @@ int main(void)
         if (handles[i] == HFP_HANDLE)
             found = 1;
     assert(found);
-
-    /* 6. The head unit asks the phone for its hands-free service, and connects
-     *    to the channel the phone names. */
-    {
-        uint8_t q[64];
-        size_t qn = bt_sdp_client_build_u16_req(7, q, sizeof q, BT_UUID_HFP_AG);
-        assert(qn > 0);
-        assert(q[0] == 0x06); /* SDP_SERVICE_SEARCH_ATTR_REQ */
-        /* the pattern is the 16 bit UUID of the service */
-        assert(q[5] == 0x35 && q[6] == 3 && q[7] == 0x19);
-        assert(q[8] == 0x11 && q[9] == 0x1f);
-        /* the attributes asked for are the protocol descriptor list */
-        assert(has_bytes(q, qn, (const uint8_t[]){0x09, 0x00, 0x04}, 3));
-    }
 
     /* 7. The requests the phone sent to the car that produced the log. Each one
      *    asks for every attribute of the records that carry a given UUID. The

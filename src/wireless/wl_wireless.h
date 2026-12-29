@@ -59,7 +59,6 @@ int wl_wireless_channel(const struct wl_wireless *w);
 /* Whether the phone has an address on the access point (the DHCP server leased one). */
 int wl_wireless_phone_has_address(const struct wl_wireless *w);
 
-int wl_wireless_page_phone(struct wl_wireless *w, int force);
 void wl_wireless_drop_bt(struct wl_wireless *w);
 void wl_wireless_mark_manual_disconnect(struct wl_wireless *w, const char *peer_mac);
 void wl_wireless_clear_manual_disconnect(struct wl_wireless *w);
