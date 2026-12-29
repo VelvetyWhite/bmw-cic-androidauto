@@ -1059,10 +1059,14 @@ static void class3_from_nonassoc(struct wl_ap_mlme *ap, const uint8_t *sta, cons
     put_le16(frame + 24, REASON_CLASS3_NONASSOC);
     (void)tx_mgmt(ap, frame, sizeof(frame));
     ap->st.class3_deauth++;
-    if (!same)
-        LOGI(TAG, "%s from a station which is not associated (%s): Deauthentication, reason 7; "
+    if (!same) {
+        char addr[18];
+        snprintf(addr, sizeof addr, "%02x:%02x:%02x:%02x:%02x:%02x",
+                 sta[0], sta[1], sta[2], sta[3], sta[4], sta[5]);
+        LOGI(TAG, "%s from the station %s, which is not associated (%s): Deauthentication, reason 7; "
              "once per address, the radio line counts them",
-             what, ap->sta_assoc ? "another station is" : "a connection from before a restart?");
+             what, addr, ap->sta_assoc ? "another station than the phone" : "we do not know it");
+    }
 }
 
 void wl_ap_mlme_rx_80211(struct wl_ap_mlme *ap, const uint8_t *mpdu, size_t len,

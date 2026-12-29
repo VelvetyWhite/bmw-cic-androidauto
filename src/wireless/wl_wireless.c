@@ -707,12 +707,18 @@ struct wl_wireless *wl_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
     }
     mcfg.channel = w->channel;
     mcfg.bw_mhz = w->bw_mhz;
-    /* How long the phone may be quiet before the access point drops it. The
-     * video goes from the phone to the car and the input events go over the
-     * Bluetooth link, so a session whose screen does not move sends almost
-     * nothing over the Wi-Fi: fifteen seconds of silence is a healthy session
-     * here, and the phone has to be told to come back. The session's own
-     * timeouts end a connection that is really gone. */
+    /* How long the phone may be quiet before the access point drops it.
+     *
+     * The session sends from the phone to the car all the time: the video, the
+     * acknowledgements of it and a ping of the AA layer about every second (car
+     * log 2026-12-29: 1143 pings in 1143.7 s). A live session is therefore
+     * never silent, and this only fires between sessions, when the phone has
+     * gone away or the AA app has been closed. The session's own timeouts end
+     * a connection that is really gone.
+     *
+     * It was fifteen seconds, the CarPlay port's value: a phone that had left
+     * was dropped, and the one that came back had to do the WPA2 handshake and
+     * the DHCP again. */
     mcfg.sta_idle_timeout_ms = 120000;
 
     struct wl_ap_mlme_ops mops;
