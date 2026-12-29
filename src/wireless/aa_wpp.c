@@ -260,15 +260,6 @@ enum { WPP_STATE_IDLE, WPP_STATE_VERSION_SENT, WPP_STATE_SETUP_SENT, WPP_STATE_R
  * this parser can hold: the stream is broken and cannot be put back in step. */
 #define WPP_MAX_PAYLOAD (WPP_RX_MAX - 4u)
 
-/* The longest frame that is sent. It has to fit in one RFCOMM packet: the
- * phone reads the length and the type of a frame from the bytes of a single
- * packet, and a frame that arrives in two is a frame it cannot read. The
- * transport splits what does not fit and says so in its log, so this bound is
- * what keeps the frames whole. The smallest MTU a phone has offered is 256;
- * the biggest frame that is sent is the setup information, about a hundred
- * bytes. */
-#define WPP_MAX_SEND 240u
-
 struct aa_wpp {
     struct aa_wpp_cfg cfg;
     int state;
@@ -312,22 +303,20 @@ static int64_t mono_ms(void)
 }
 
 /* Sends one frame: the length, the type and the payload. The whole frame goes
- * out in one write, so that it leaves as one RFCOMM packet: the phone reads
- * the length and the type of a frame from the bytes of a single packet, and a
- * frame that arrives in two is a frame it cannot read. */
+ * out in one write; the transport may carry it in several packets, and the
+ * reader puts them back together. The phone reads the length and the type from
+ * the stream, not from the packet. */
 static int wpp_send(struct aa_wpp *w, uint16_t type, const struct pb *msg)
 {
-    uint8_t frame[WPP_MAX_SEND + 4];
+    uint8_t frame[WPP_MAX_PAYLOAD + 4];
     size_t total;
     int rc;
     if (!w->cfg.send) {
         return -1;
     }
-    if (msg->n > WPP_MAX_SEND) {
-        /* Too long for one packet of the link: the phone would read half of
-         * it as a frame of its own. */
-        LOGE(TAG, "the message of type %u is too long for one packet: %u bytes",
-             (unsigned)type, (unsigned)msg->n);
+    if (msg->n > WPP_MAX_PAYLOAD) {
+        /* Too long for the reader to hold: it would not be read back either. */
+        LOGE(TAG, "the message of type %u is too long: %u bytes", (unsigned)type, (unsigned)msg->n);
         return -1;
     }
     total = 4u + msg->n;
