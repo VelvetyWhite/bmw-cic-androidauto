@@ -707,7 +707,13 @@ struct wl_wireless *wl_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
     }
     mcfg.channel = w->channel;
     mcfg.bw_mhz = w->bw_mhz;
-    mcfg.sta_idle_timeout_ms = 15000;
+    /* How long the phone may be quiet before the access point drops it. The
+     * video goes from the phone to the car and the input events go over the
+     * Bluetooth link, so a session whose screen does not move sends almost
+     * nothing over the Wi-Fi: fifteen seconds of silence is a healthy session
+     * here, and the phone has to be told to come back. The session's own
+     * timeouts end a connection that is really gone. */
+    mcfg.sta_idle_timeout_ms = 120000;
 
     struct wl_ap_mlme_ops mops;
     memset(&mops, 0, sizeof(mops));

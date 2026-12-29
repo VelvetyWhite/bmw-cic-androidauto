@@ -182,7 +182,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (hdd/"libcicaa.so").read_text()=="newest" and (hdd/"logs/cicaa.log").read_text()=="hangs"
     assert (base/"reboots").read_text().splitlines()==["reboot"]*5
     (base/"release").touch(); time.sleep(1)
-print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install, full disk, hanging log copy")
 
     # A stick that asks for the logs only: the logs are copied, nothing is
     # installed, the flash is not touched and the car does not reboot.
@@ -198,5 +197,6 @@ print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat ins
     assert (flash/"AAPlugin.so").read_text()==before          # nothing installed
     reboots_after = (base/"reboots").read_text() if (base/"reboots").exists() else ""
     assert reboots_after==reboots_before                      # no reboot
-print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install, logs only")
 
+print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install, full disk, hanging log copy")
+print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install, logs only")
