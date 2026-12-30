@@ -536,6 +536,17 @@ int main(int argc, char **argv)
             if (g_stop != 0) {
                 break;
             }
+            if (wl_wireless_dongle_gone(g_wl)) {
+                /* The dongle was unplugged: nothing can come back over it, and
+                 * the helper waits for a phone that can never arrive. The plugin
+                 * starts a new one, which waits for the dongle the same way. */
+                LOGE(TAG, "the dongle is gone: the helper ends");
+                if (g_link != NULL) {
+                    g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
+                }
+                link_state(AA_WLAN_FAILED);
+                break;
+            }
             continue;
         }
         if (fd < 0) {

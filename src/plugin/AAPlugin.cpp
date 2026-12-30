@@ -1782,6 +1782,18 @@ static void job_watch() {
     alog(run ? "  step now:" : "  last step:"); alog(g_step);
 }
 static int g_aux_tid = 0, g_aux_tid_ok = 0;
+static int wlan_launch(void);
+static void wlan_stop(void);
+
+/* How long to wait before the helper is started again after it died: five
+ * seconds, then twice as long each time, up to a minute. A minute is enough:
+ * the helper waits fifteen seconds for the dongle itself, so a dongle that
+ * comes back is found within a minute or two. */
+#define WLAN_BACKOFF_FIRST_MS 5000
+#define WLAN_BACKOFF_MAX_MS 60000
+static long g_wlan_retry_at = 0;    /* when to start it again, 0: not */
+static long g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
+
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
     long start = mono_ms(); AutoWatch watch; watch.init((unsigned)start); int disp = 0, shown_once = 0, reclaim_armed = 0;
@@ -1840,14 +1852,46 @@ static void* aux_thread(void*) {
              * button would turn the mode off instead of starting a new helper.
              * The mode is off when the helper is gone. */
             if (g_wlan_pid > 0) {
-                int st2 = 0;
+                int st2 = 0, gone = 0;
                 if (waitpid(g_wlan_pid, &st2, WNOHANG) == g_wlan_pid) {
                     g_wlan_pid = 0;
+                    gone = 1;
+                }
+                if (gone) {
                     unlink(AAP_WLAN);
                     alog_val("Wi-Fi: the helper is gone (exit code)", (st2 >> 8) & 0xff);
                     g_wlan_state = 0;
                     g_wlan_state_new = 1;
                     iba_queue(TASK_AUX);
+                    /* The user wants the wireless link: try again, further
+                     * apart each time. A helper that waits for a phone that
+                     * does not come does not exit, so a phone that is not there
+                     * is never a reason to try again. */
+                    if (file_exists(AAP_WLAN_ON)) {
+                        g_wlan_retry_at = (long)mono_ms() + g_wlan_backoff_ms;
+                        if (g_wlan_backoff_ms < WLAN_BACKOFF_MAX_MS)
+                            g_wlan_backoff_ms *= 2;
+                    }
+                }
+            }
+            /* The helper follows the setting, and this thread is the only one
+             * that starts or stops it: the button writes the setting, and one
+             * actor owns the helper. */
+            if (file_exists(AAP_WLAN_ON)) {
+                if (g_wlan_pid <= 0 && !g_wlan_retry_at)
+                    g_wlan_retry_at = (long)mono_ms();   /* the setting is new: start now */
+            } else if (g_wlan_pid > 0 || g_wlan_retry_at) {
+                g_wlan_retry_at = 0;
+                wlan_stop();           /* the setting is off: the helper goes */
+            }
+            if (g_wlan_pid <= 0 && g_wlan_retry_at && (long)mono_ms() >= g_wlan_retry_at) {
+                g_wlan_retry_at = 0;
+                if (wlan_launch() == 0) {
+                    alog("Wi-Fi: the helper is started");
+                } else {
+                    g_wlan_retry_at = (long)mono_ms() + g_wlan_backoff_ms;
+                    if (g_wlan_backoff_ms < WLAN_BACKOFF_MAX_MS)
+                        g_wlan_backoff_ms *= 2;
                 }
             }
         }
@@ -2334,7 +2378,7 @@ static void status_line(bmw::PluginApp* app) {
         for (int i = 0; i < 4; ++i) app->updateModel(MODEL_NIGHT_ON + i, i == night);
         /* The switch shows the mode, so that the press answers at once. Whether
          * the radio is up is in the status line. */
-        app->updateModel(MODEL_WLAN_ON, file_exists(AAP_WLAN) != 0);
+        app->updateModel(MODEL_WLAN_ON, file_exists(AAP_WLAN_ON) != 0);
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
     }
@@ -2395,19 +2439,27 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
  * with the phone. It runs beside the session; the flag file tells the session which
  * transport to use. The helper writes its own log, like cicaalive does. */
 static void wlan_stop(void) {
-    if (g_wlan_pid > 0) {
-        kill(g_wlan_pid, SIGTERM);
-        /* The helper is our child: take it back, so it does not stay behind as a
-         * zombie. The wait is short and bounded: the helper dies on the signal,
-         * and a helper that does not is left to die with the car. */
+    pid_t pid = g_wlan_pid;
+    int gone = 0;
+    g_wlan_pid = 0;
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        /* The helper is our child: take it back, so it does not stay behind as
+         * a zombie. The wait is short and bounded: the helper dies on the
+         * signal. One that does not is killed: a helper left behind would hold
+         * the dongle and the radio, and the next one could not have them. */
         for (int i = 0; i < 50; i++) {
             int st = 0;
-            int r = waitpid(g_wlan_pid, &st, WNOHANG);
-            if (r == g_wlan_pid || r < 0) break;
+            int r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || r < 0) { gone = 1; break; }
             usleep(20000);   /* at most a second */
         }
-        g_wlan_pid = 0;
+        if (!gone) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+        }
     }
+    /* The wireless link is not in use: the session must not take it. */
     unlink(AAP_WLAN);
 }
 
@@ -2474,19 +2526,36 @@ static void wlan_ui_refresh(void)
     status_line(app);
 }
 
-/* Wi-Fi on/off: the phone talks to the car over the air instead of the cable. */
+/* Starts the helper and tells the session that the wireless link is the one to
+ * use. The flag in RAM is what the session reads; the setting on the disk is
+ * what the user asked for. */
+static int wlan_launch(void) {
+    int rc = wlan_start();
+    if (rc == 0) {
+        /* The flag tells the session to take the wireless link. */
+        int f = open(AAP_WLAN, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f >= 0) close(f);
+        g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
+    }
+    return rc;
+}
+
+/* Wi-Fi on/off: the phone talks to the car over the air instead of the cable.
+ * The setting is on the disk and survives the reboot; the flag in RAM says that
+ * the helper is running now.
+ *
+ * The button only writes the setting. The helper is started and stopped by the
+ * aux thread alone, so that one actor owns it and two of them can never start
+ * two. */
 static bool onWlan(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
     alog("Wi-Fi: the button");
-    if (file_exists(AAP_WLAN)) {
-        wlan_stop();
+    if (file_exists(AAP_WLAN_ON)) {
+        unlink(AAP_WLAN_ON);   /* the setting is off */
         alog("Wi-Fi: off");
     } else {
-        if (wlan_start()) { show_step(app, "Wi-Fi: the helper is not there"); return true; }
-        {   /* The flag tells the session to take the wireless link. */
-            int f = open(AAP_WLAN, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (f >= 0) close(f);
-        }
+        int f = open(AAP_WLAN_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f >= 0) close(f);  /* the setting is on */
         alog("Wi-Fi: on");
     }
     status_line(app);
@@ -3309,10 +3378,12 @@ static void hmi_start(bmw::PluginApp* app) {
 static bool hmi_stop(void* app) {
     g_poll_quit = 1;
     g_aux_stop = 1;
-    /* The wireless helper holds the dongle: it must go with the plugin, or the
-     * next instance of the plugin finds the dongle busy. */
-    wlan_stop();
+    /* The aux thread is joined before the helper is stopped: it is the one that
+     * starts the helper, so nothing can start one behind the plugin's back and
+     * leave it behind. The helper holds the dongle: it must go with the plugin,
+     * or the next instance of the plugin finds the dongle busy. */
     if (g_aux_tid_ok) { pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }
+    wlan_stop();
     if (!poll_join()) return false;
     keys_restore();
     tui_hook_restore();

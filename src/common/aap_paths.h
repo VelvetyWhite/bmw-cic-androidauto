@@ -28,7 +28,8 @@
 #define AAP_ST_SHM    "/dev/shmem/aap.st"           /* cicaalive -> plugin: "AAST vram_off session" (DSP status block) */
 #define AAP_PARK_FLAG "/dev/shmem/aap.park"         /* RAM: AA left but kept running (fastswitch): L1 given back */
 #define AAP_SEED      "/dev/shmem/aap.seed"         /* RAM: entropy chaining (CIC has no /dev/random) */
-#define AAP_WLAN      "/dev/shmem/aap.wlan"         /* RAM: the plugin started the wireless helper: AA over Wi-Fi */
+#define AAP_WLAN      "/dev/shmem/aap.wlan"         /* RAM: the wireless helper is running: AA over Wi-Fi */
+#define AAP_WLAN_ON   AAP_DIR "/wlan.on"            /* HDD: the user wants the wireless link (the setting) */
 #define AAP_WLAN_BIN  AAP_DIR "/aawireless"         /* the wireless helper: the dongle, the access point, the Bluetooth link */
 #define AAP_WLAN_FW   AAP_DIR "/fw"                 /* the dongle's firmware (Realtek) */
 #define AAP_WLAN_STATE AAP_DIR "/state"             /* the passphrase and the paired phones */

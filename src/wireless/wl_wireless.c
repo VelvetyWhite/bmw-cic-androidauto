@@ -135,6 +135,7 @@ struct wl_wireless {
     volatile int stop;
     pthread_t rx_thread;
     int rx_running;
+    int rx_gone;              /* the dongle was unplugged: the radio hears nothing */
 
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
@@ -444,6 +445,7 @@ static void *rx_thread_main(void *arg)
         uint64_t now = mono_ms();
         if (got < 0) {
             LOGW(TAG, "RTL8821CU WLAN bulk IN ended (unplugged?)");
+            w->rx_gone = 1;   /* the dongle is gone: the radio cannot come back */
             break;
         }
         if (got > 0) {
@@ -629,6 +631,8 @@ static int start_cancelled(const struct wl_wireless *w) { return w->cfg.cancelle
 static const char *g_failed = ""; /* the step the last wl_wireless_start failed at */
 
 const char *wl_wireless_failed_step(void) { return g_failed; }
+
+int wl_wireless_dongle_gone(const struct wl_wireless *w) { return w ? w->rx_gone : 0; }
 
 struct wl_wireless *wl_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_usb *bt_usb,
                                       const struct wl_wireless_cfg *cfg)

@@ -49,6 +49,11 @@ void wl_wireless_stop(struct wl_wireless *w);
  * ("cancelled" if cfg.cancelled said so). */
 const char *wl_wireless_failed_step(void);
 
+/* Is the dongle gone? The radio stops hearing when it is unplugged, and the
+ * helper has to end then: nothing can come back over a dongle that is not
+ * there, and the plugin starts a new helper when this one ends. */
+int wl_wireless_dongle_gone(const struct wl_wireless *w);
+
 const char *wl_wireless_ssid(const struct wl_wireless *w);
 const char *wl_wireless_passphrase(const struct wl_wireless *w);
 const uint8_t *wl_wireless_bssid(const struct wl_wireless *w);
