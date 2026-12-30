@@ -1129,6 +1129,7 @@ static aa_wlan_hdr *g_wlan_link;          /* the link of the helper (read only) 
 static volatile unsigned g_wlan_state;    /* its state, read by the aux thread */
 static pid_t g_wlan_pid;                   /* the helper (the aux thread watches it) */
 static volatile int g_wlan_state_new;     /* it changed: the page must follow */
+static int g_wlan_tick;                   /* the tenths of a second since the phone was last asked for */
 
 /* The state of the helper, 0 when there is none. Only the aux thread calls
  * this, so the mapping is made once and there is no race on it. */
@@ -1794,11 +1795,182 @@ static void wlan_stop(void);
 static long g_wlan_retry_at = 0;    /* when to start it again, 0: not */
 static long g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
 
+/* The exit code of the helper, out of the wait status: the second byte holds
+ * the code the helper returned, the first the signal that killed it. The
+ * helper says why it ended (aa_wlan_link.h), and the plugin reads that to
+ * know whether the setup is broken or the dongle merely went away.
+ * -1 when a signal killed the helper: the reason is unknown. */
+static int wlan_exit_code(int status)
+{
+    if ((status & 0x7f) != 0) {
+        return -1;
+    }
+    return (status >> 8) & 0xff;
+}
+
+/* True when the setup itself is broken, so that every try must wait longer
+ * than the last.
+ *
+ * The exit code of the helper says why it ended. Three of them get better by
+ * themselves and keep the short wait: the dongle is not in the port (the
+ * helper waits fifteen seconds for it), it went away while the helper ran (the
+ * user puts it back), or the plugin stopped the helper on purpose. The others
+ * do not: the shared link could not be opened, the radio did not come up, or
+ * the projection port could not listen. None of them gets better by itself,
+ * and a helper that dies of them again and again must not spin.
+ *
+ * A signal says nothing: the reason is unknown. The state the helper reached
+ * says then whether the setup worked. The radio being up means the dongle was
+ * there and the access point came up, and a helper that was that far and then
+ * died is not a broken setup. */
+static bool wlan_setup_broken(int code, unsigned state)
+{
+    switch (code) {
+    case AA_WLAN_EXIT_NO_DONGLE:
+    case AA_WLAN_EXIT_DONGLE_GONE:
+    case AA_WLAN_EXIT_STOPPED:
+        return false;               /* these get better by themselves */
+    case AA_WLAN_EXIT_LINK:
+    case AA_WLAN_EXIT_RADIO:
+    case AA_WLAN_EXIT_PORT:
+        return true;                /* these do not */
+    default:
+        /* A signal, or a code that is not known: the reason is unknown, and
+         * the state the helper reached is what is left to go on. */
+        return !((state == AA_WLAN_RADIO_UP) || (state == AA_WLAN_PHONE_IN) ||
+                  (state == AA_WLAN_PHONE_OUT));
+    }
+}
+
+/* The wait before the helper is started again, in milliseconds.
+ *
+ * A setup that is broken is retried less and less often: five seconds, then
+ * twice as long each time, up to a minute. A setup that works, or that waits
+ * only for the dongle, keeps the short wait: the helper waits fifteen seconds
+ * for the dongle itself, so a dongle that comes back is found within a minute
+ * either way.
+ *
+ * The ladder has two owners, and they never fight: this one moves it while
+ * the mode is on, and wlan_backoff_reset() puts it back while the mode is
+ * off. When a third place moved it as well, the wait was doubled on every
+ * death and set back to five seconds on every start, and it never grew. */
+static long wlan_backoff_wait(bool broken)
+{
+    long wait;
+    if (!broken) {
+        /* The setup is not broken: the wait is the short one, and the ladder
+         * starts over. */
+        wait = WLAN_BACKOFF_FIRST_MS;
+        g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
+        return wait;
+    }
+    wait = g_wlan_backoff_ms;
+    if (g_wlan_backoff_ms < WLAN_BACKOFF_MAX_MS) {
+        g_wlan_backoff_ms *= 2;
+        if (g_wlan_backoff_ms > WLAN_BACKOFF_MAX_MS)
+            g_wlan_backoff_ms = WLAN_BACKOFF_MAX_MS;
+    }
+    return wait;
+}
+
+/* The ladder starts over: the user asks for the wireless link again with a
+ * fresh try, not with the wait that the last failure left behind. */
+static void wlan_backoff_reset(void)
+{
+    g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
+}
+
+/* The supervisor of the helper: one tick of it.
+ *
+ * The aux thread calls this every tenth of a second. It watches the helper,
+ * starts it when the setting is on and it is not running, and stops it when
+ * the setting is off. It is a function of its own because it is one thing the
+ * aux thread does, and because the rules that decide when the helper is
+ * started again are the rules the tests have to hold.
+ *
+ * The exit code of the helper says why it ended, and the wait before the next
+ * try follows it: a setup that is broken waits longer each time, and one that
+ * waits only for the dongle keeps the short wait. */
+static void wlan_supervise(void)
+{
+    /* The radio of the helper: the switch of the Wi-Fi button follows it, and
+     * a helper that gave up has to say why. */
+    unsigned st = wlan_helper_state();
+    if (st != g_wlan_state) {
+        g_wlan_state = st;
+        g_wlan_state_new = 1;
+        alog_val("Wi-Fi: the state of the helper", (int)st);
+        iba_queue(TASK_AUX);
+    }
+    /* The phone waits on the line for the session to answer it. If the HMI was
+     * busy when it arrived, the start has to be tried again: the phone gives
+     * the head unit about ten seconds. The check goes on while the phone
+     * waits, also when a session runs: the one that runs may end before the
+     * phone gives up. */
+    if ((st == AA_WLAN_PHONE_IN) && (++g_wlan_tick >= 10)) {
+        g_wlan_tick = 0;
+        iba_queue(TASK_AUX);
+    }
+    /* A helper that died leaves the mode on and nothing behind it: the
+     * button would turn the mode off instead of starting a new helper.
+     * The mode is off when the helper is gone. */
+    if (g_wlan_pid > 0) {
+        int st2 = 0, gone = 0;
+        if (waitpid(g_wlan_pid, &st2, WNOHANG) == g_wlan_pid) {
+            g_wlan_pid = 0;
+            gone = 1;
+        }
+        if (gone) {
+            int code = wlan_exit_code(st2);
+            unlink(AAP_WLAN);
+            alog_val("Wi-Fi: the helper is gone (exit code)", code);
+            g_wlan_state = 0;
+            g_wlan_state_new = 1;
+            iba_queue(TASK_AUX);
+            /* The user wants the wireless link: try again, further apart each
+             * time if the setup is broken. A helper that waits for a phone
+             * that does not come does not exit, so a phone that is not there
+             * is never a reason to try again. */
+            if (file_exists(AAP_WLAN_ON)) {
+                g_wlan_retry_at = (long)mono_ms() +
+                                   wlan_backoff_wait(wlan_setup_broken(code, st));
+            }
+        }
+    }
+    /* The helper follows the setting, and this thread is the only one
+     * that starts or stops it: the button writes the setting, and one
+     * actor owns the helper. */
+    if (file_exists(AAP_WLAN_ON)) {
+        if (g_wlan_pid <= 0 && !g_wlan_retry_at)
+            g_wlan_retry_at = (long)mono_ms();   /* the setting is new: start now */
+    } else {
+        /* The mode is off: the ladder starts over. The user asks for
+         * the wireless link again with a fresh try, not with the wait
+         * that the last failure left behind. */
+        wlan_backoff_reset();
+        if (g_wlan_pid > 0 || g_wlan_retry_at) {
+            g_wlan_retry_at = 0;
+            wlan_stop();       /* the setting is off: the helper goes */
+        }
+    }
+    if (g_wlan_pid <= 0 && g_wlan_retry_at && (long)mono_ms() >= g_wlan_retry_at) {
+        g_wlan_retry_at = 0;
+        if (wlan_launch() == 0) {
+            alog("Wi-Fi: the helper is started");
+        } else {
+            /* The helper did not even start: the setup is broken. */
+            g_wlan_retry_at = (long)mono_ms() + wlan_backoff_wait(true);
+        }
+    }
+}
+
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
     long start = mono_ms(); AutoWatch watch; watch.init((unsigned)start); int disp = 0, shown_once = 0, reclaim_armed = 0;
+    /* The counter of the supervisor belongs to this thread: it starts over with
+     * it, as it did when the counter was a local of this thread. */
+    g_wlan_tick = 0;
     int find_pid = 0, find_done = 0, who_done = 0;
-    int wlan_tick = 0;   /* the tenths of a second since the phone was last asked for */
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
         if (g_aux_stop) break;
@@ -1829,72 +2001,9 @@ static void* aux_thread(void*) {
         if (!d && shown_once) reclaim_armed = 1;
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
-        /* The radio of the helper: the switch of the Wi-Fi button follows it, and
-         * a helper that gave up has to say why. */
-        {
-            unsigned st = wlan_helper_state();
-            if (st != g_wlan_state) {
-                g_wlan_state = st;
-                g_wlan_state_new = 1;
-                alog_val("Wi-Fi: the state of the helper", (int)st);
-                iba_queue(TASK_AUX);
-            }
-            /* The phone waits on the line for the session to answer it. If the
-             * HMI was busy when it arrived, the start has to be tried again:
-             * the phone gives the head unit about ten seconds. The check goes
-             * on while the phone waits, also when a session runs: the one that
-             * runs may end before the phone gives up. */
-            if ((st == AA_WLAN_PHONE_IN) && (++wlan_tick >= 10)) {
-                wlan_tick = 0;
-                iba_queue(TASK_AUX);
-            }
-            /* A helper that died leaves the mode on and nothing behind it: the
-             * button would turn the mode off instead of starting a new helper.
-             * The mode is off when the helper is gone. */
-            if (g_wlan_pid > 0) {
-                int st2 = 0, gone = 0;
-                if (waitpid(g_wlan_pid, &st2, WNOHANG) == g_wlan_pid) {
-                    g_wlan_pid = 0;
-                    gone = 1;
-                }
-                if (gone) {
-                    unlink(AAP_WLAN);
-                    alog_val("Wi-Fi: the helper is gone (exit code)", (st2 >> 8) & 0xff);
-                    g_wlan_state = 0;
-                    g_wlan_state_new = 1;
-                    iba_queue(TASK_AUX);
-                    /* The user wants the wireless link: try again, further
-                     * apart each time. A helper that waits for a phone that
-                     * does not come does not exit, so a phone that is not there
-                     * is never a reason to try again. */
-                    if (file_exists(AAP_WLAN_ON)) {
-                        g_wlan_retry_at = (long)mono_ms() + g_wlan_backoff_ms;
-                        if (g_wlan_backoff_ms < WLAN_BACKOFF_MAX_MS)
-                            g_wlan_backoff_ms *= 2;
-                    }
-                }
-            }
-            /* The helper follows the setting, and this thread is the only one
-             * that starts or stops it: the button writes the setting, and one
-             * actor owns the helper. */
-            if (file_exists(AAP_WLAN_ON)) {
-                if (g_wlan_pid <= 0 && !g_wlan_retry_at)
-                    g_wlan_retry_at = (long)mono_ms();   /* the setting is new: start now */
-            } else if (g_wlan_pid > 0 || g_wlan_retry_at) {
-                g_wlan_retry_at = 0;
-                wlan_stop();           /* the setting is off: the helper goes */
-            }
-            if (g_wlan_pid <= 0 && g_wlan_retry_at && (long)mono_ms() >= g_wlan_retry_at) {
-                g_wlan_retry_at = 0;
-                if (wlan_launch() == 0) {
-                    alog("Wi-Fi: the helper is started");
-                } else {
-                    g_wlan_retry_at = (long)mono_ms() + g_wlan_backoff_ms;
-                    if (g_wlan_backoff_ms < WLAN_BACKOFF_MAX_MS)
-                        g_wlan_backoff_ms *= 2;
-                }
-            }
-        }
+        /* The helper is watched and started and stopped here: one actor owns
+         * it, and the button only writes the setting. */
+        wlan_supervise();
         iba_queue((g_aux_job_connect || g_auto_unmark || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
         watch.poll((unsigned)mono_ms());
         job_watch();
@@ -2445,14 +2554,18 @@ static void wlan_stop(void) {
     if (pid > 0) {
         kill(pid, SIGTERM);
         /* The helper is our child: take it back, so it does not stay behind as
-         * a zombie. The wait is short and bounded: the helper dies on the
-         * signal. One that does not is killed: a helper left behind would hold
-         * the dongle and the radio, and the next one could not have them. */
-        for (int i = 0; i < 50; i++) {
+         * a zombie. The wait is bounded: the helper dies on the signal, and
+         * its own shutdown is given five seconds. That is enough for what it
+         * does on the way out: it waits for the readers of the Bluetooth
+         * channels (two seconds at the most), lets the phone's link go, and
+         * stops the radio. One that does not finish is killed: a helper left
+         * behind would hold the dongle and the radio, and the next one could
+         * not have them. */
+        for (int i = 0; i < 250; i++) {
             int st = 0;
             int r = waitpid(pid, &st, WNOHANG);
             if (r == pid || r < 0) { gone = 1; break; }
-            usleep(20000);   /* at most a second */
+            usleep(20000);   /* at most five seconds */
         }
         if (!gone) {
             kill(pid, SIGKILL);
@@ -2535,7 +2648,6 @@ static int wlan_launch(void) {
         /* The flag tells the session to take the wireless link. */
         int f = open(AAP_WLAN, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (f >= 0) close(f);
-        g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
     }
     return rc;
 }

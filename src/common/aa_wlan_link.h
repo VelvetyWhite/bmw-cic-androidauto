@@ -54,6 +54,31 @@ enum {
     AA_WLAN_FAIL_THREADS = 5,     /* the threads of the connection did not start */
 };
 
+/* The exit code of the helper. The plugin reads it to know how long to wait
+ * before it starts another one.
+ *
+ * The setup is broken when the helper could not get the radio up for a reason
+ * that does not get better by itself: the link, the radio or the port. Every
+ * try then waits longer than the last.
+ *
+ * The dongle is not one of them, in either direction: it is not in the port,
+ * or it went away while the helper ran. The user puts it back, and the helper
+ * waits fifteen seconds for it on its own, so the wait stays short.
+ *
+ * These codes are not the reasons above. The reason says why the helper gave
+ * up and is shown on the screen; the code says how it ended and decides the
+ * wait. The two families have numbers of their own, and they do not mean the
+ * same thing: the code 2 is a missing dongle, and the reason 2 is a radio
+ * that did not come up. */
+enum {
+    AA_WLAN_EXIT_STOPPED = 0,      /* the plugin stopped it */
+    AA_WLAN_EXIT_LINK = 1,         /* the shared link could not be opened */
+    AA_WLAN_EXIT_NO_DONGLE = 2,    /* no dongle in the port */
+    AA_WLAN_EXIT_RADIO = 3,        /* the radio did not come up */
+    AA_WLAN_EXIT_PORT = 4,         /* the projection port could not be opened */
+    AA_WLAN_EXIT_DONGLE_GONE = 5   /* the dongle went away while it ran */
+};
+
 /* One direction: the producer writes at wpos, the consumer reads at rpos. The
  * producer waits when the ring is full: the bytes of a session cannot be
  * dropped. */

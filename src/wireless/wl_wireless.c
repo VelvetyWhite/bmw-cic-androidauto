@@ -135,7 +135,7 @@ struct wl_wireless {
     volatile int stop;
     pthread_t rx_thread;
     int rx_running;
-    int rx_gone;              /* the dongle was unplugged: the radio hears nothing */
+    volatile int rx_gone;     /* the dongle was unplugged: the radio hears nothing */
 
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;

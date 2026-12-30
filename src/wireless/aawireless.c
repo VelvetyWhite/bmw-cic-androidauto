@@ -92,6 +92,74 @@ struct wpp_channel {
 static pthread_mutex_t g_channel_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct wpp_channel *g_channel;   /* the channel that is open */
 
+/* The readers of the Bluetooth channels that are still running.
+ *
+ * A reader is detached: it ends when its channel does, and it frees what
+ * belongs to it. Its channel lives inside the Bluetooth stack, though, and
+ * the stack may not be torn down while a reader is still inside it. This
+ * counts the readers, and the shutdown waits for the count to reach zero
+ * before the stack goes.
+ *
+ * The count reaches zero on its own, and soon: a read gives up after half a
+ * second and a send after a second and a half (the USB write to the dongle
+ * has its own timeout), so a reader that is told to stop is gone within two
+ * seconds. */
+static pthread_mutex_t g_readers_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_readers;
+
+/* The nap of the helper, below. */
+static void wl_nap_ms(int ms);
+
+static void reader_done(void)
+{
+    pthread_mutex_lock(&g_readers_lock);
+    --g_readers;
+    pthread_mutex_unlock(&g_readers_lock);
+}
+
+static int readers_left(void)
+{
+    int left;
+    pthread_mutex_lock(&g_readers_lock);
+    left = g_readers;
+    pthread_mutex_unlock(&g_readers_lock);
+    return left;
+}
+
+/* Waits for the readers to end, so that the stack they are inside may go.
+ *
+ * The wait is three seconds and no longer: a reader that is told to stop is
+ * gone within two (a read gives up after half a second, a send after a second
+ * and a half). If it ever runs out, the log says so, because that means a
+ * reader is stuck where this code believes none can be.
+ *
+ * The wait asks again every little while instead of sleeping on a condition:
+ * a condition variable of POSIX counts its time on the wall clock unless it
+ * is told otherwise, and the wall clock of a car can be set under it. */
+static void readers_wait(void)
+{
+    struct timespec t;
+    int left;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += 3;
+    for (;;) {
+        left = readers_left();
+        if (left == 0) {
+            return;
+        }
+        {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec > t.tv_sec) ||
+                ((now.tv_sec == t.tv_sec) && (now.tv_nsec >= t.tv_nsec))) {
+                break;
+            }
+        }
+        wl_nap_ms(5);
+    }
+    LOGE(TAG, "a reader of a Bluetooth channel did not end: %d left", left);
+}
+
 static int64_t wl_now_ms(void)
 {
     struct timespec t;
@@ -154,6 +222,12 @@ static int link_open(void)
 static void link_state(uint32_t state)
 {
     if (g_link != NULL) {
+        /* A failure is the last word of the helper: the threads that end with
+         * the connection write PHONE_OUT after it, and that would take the
+         * reason off the page. A new connection (PHONE_IN) starts over. */
+        if ((g_link->state == AA_WLAN_FAILED) && (state == AA_WLAN_PHONE_OUT)) {
+            return;
+        }
         g_link->state = state;
     }
 }
@@ -261,6 +335,8 @@ static void *rfcomm_reader(void *arg)
     if (current) {
         link_state(AA_WLAN_PHONE_OUT);
     }
+    /* Last: the shutdown may free the stack as soon as this is seen. */
+    reader_done();
     return 0;
 }
 
@@ -333,10 +409,14 @@ static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *pe
     pthread_mutex_lock(&g_channel_lock);
     g_channel = ch;
     pthread_mutex_unlock(&g_channel_lock);
+    pthread_mutex_lock(&g_readers_lock);
+    ++g_readers;
+    pthread_mutex_unlock(&g_readers_lock);
     if (pthread_create(&reader, NULL, rfcomm_reader, ch) == 0) {
         pthread_detach(reader);
     } else {
         LOGE(TAG, "cannot read the projection channel");
+        reader_done();     /* the reader that was counted never started */
         pthread_mutex_lock(&g_channel_lock);
         if (g_channel == ch) {
             g_channel = NULL;
@@ -422,6 +502,66 @@ static void *session_to_sock(void *arg)
     return 0;
 }
 
+/* ---- the end of a session ---- */
+
+/* Why a wait ends.
+ *
+ * Three things can end a wait: the phone goes, the dongle goes, or the
+ * plugin stops the helper. The radio is asked as well: the dongle can be
+ * unplugged under a session, and then the phone is out of reach, but the
+ * connection stays up until the keep-alive of the socket gives up, a minute
+ * and a half later. The radio knows at once, so the helper must not wait for
+ * the phone.
+ *
+ * There is one place that decides this, and both waits ask it: the wait for
+ * the phone to come and the wait for it to go. When the rule was written
+ * twice, the copy that answered the phone to come was the one that was
+ * forgotten when the dongle was unplugged under a session, and the helper
+ * sat there for ninety seconds until the socket gave up. */
+enum {
+    WAIT_RUNNING = 0,
+    WAIT_PHONE_GONE,
+    WAIT_DONGLE_GONE,
+    WAIT_STOPPED
+};
+
+/* Why the wait ends.
+ *
+ * The state of the link says whether the phone is on the line: the reader of
+ * the socket writes AA_WLAN_PHONE_OUT when the connection ends. That is a
+ * reason to end a session, but not a reason to end the wait for a phone that
+ * has not come yet, so the caller says which wait it is.
+ *
+ * The dongle and the stop flag end any wait, and the dongle ends it before
+ * the socket can: the radio hears the dongle leave, and the socket only
+ * finds out when its keep-alive gives up. */
+static int wait_end(uint32_t state, int dongle_gone, int stopped, int waiting_for_phone)
+{
+    if (stopped != 0) {
+        return WAIT_STOPPED;
+    }
+    if (dongle_gone != 0) {
+        return WAIT_DONGLE_GONE;
+    }
+    if ((!waiting_for_phone) && (state != AA_WLAN_PHONE_IN)) {
+        return WAIT_PHONE_GONE;
+    }
+    return WAIT_RUNNING;
+}
+
+/* The dongle is gone: the radio cannot come back and the phone is out of
+ * reach. The helper ends; the plugin starts another one, which waits for the
+ * dongle the same way and gives up after fifteen seconds. */
+static void end_for_the_dongle(int *exit_code)
+{
+    LOGE(TAG, "the dongle is gone: the helper ends");
+    if (g_link != NULL) {
+        g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
+    }
+    link_state(AA_WLAN_FAILED);
+    *exit_code = AA_WLAN_EXIT_DONGLE_GONE;
+}
+
 /* ---- the main ---- */
 
 /* The log goes to a file when the plugin names one, the way cicaalive does. */
@@ -439,122 +579,42 @@ static void log_to_file(const char *line)
     }
 }
 
-int main(int argc, char **argv)
+/* The sessions, one after the other, until the plugin stops the helper or the
+ * radio dies.
+ *
+ * It is a function of its own because it is the whole life of the helper: the
+ * test drives it against a radio that dies under a session, which is what the
+ * log of the car showed.
+ *
+ * Returns the reason the helper ends: the plugin reads it and decides how long
+ * to wait before it starts another one. */
+static int helper_serve(int listen_fd)
 {
-    struct rtl_usb *wlan = NULL;
-    struct bt_hci_usb *bt = NULL;
-    struct wl_rtl_qnx *qnx;
-    struct wl_wireless_cfg cfg;
     pthread_t t1, t2;
     bool have_t1 = false, have_t2 = false;
-    int64_t deadline;
-    int bound_port = 0;
-    int listen_fd = -1;
+    int exit_code = AA_WLAN_EXIT_STOPPED;
 
-    wl_log_threshold = WL_LOG_INFO;
-
-    /* The plugin stops the helper with SIGTERM: the radio must go down in an
-     * orderly way, not with the process in the middle of a transfer. */
-    signal(SIGTERM, on_signal);
-    signal(SIGINT, on_signal);
-
-    /* The plugin starts the helpers the same way: argv[1] is the command,
-     * argv[2] the log file (it gives it when logging is on). Without one the
-     * helper writes beside the other logs, so that a test in a car leaves a
-     * trace even when the logging of the plugin is off. */
-    {
-        const char *logp = (argc > 2) ? argv[2] : 0;
-        if (logp == 0 || logp[0] == '\0') {
-            logp = AAP_LOGDIR "/aawireless.log";
-        }
-        mkdir(AAP_LOGDIR, 0755);
-        g_logf = fopen(logp, "a");
-        if (g_logf != NULL) {
-            wl_log_sink = log_to_file;
-        }
-        else {
-            LOGW(TAG, "cannot open the log file %s", logp);
-        }
-    }
-
-    if (link_open() != 0) {
-        return 1;
-    }
-    link_state(AA_WLAN_STARTING);
-    LOGI(TAG, "the wireless helper starts");
-
-    /* The dongle. */
-    deadline = wl_now_ms() + DONGLE_WAIT_MS;
-    qnx = wl_rtl_qnx_open(deadline, 0, &wlan, &bt);
-    if (!qnx) {
-        LOGE(TAG, "no Wi-Fi dongle");
-        g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
-        link_state(AA_WLAN_FAILED);
-        return 2;
-    }
-
-    /* The access point, the address service and the Bluetooth stack. */
-    memset(&cfg, 0, sizeof cfg);
-    cfg.name = AP_SSID;
-    cfg.fw_dir = FW_DIR;
-    cfg.state_dir = STATE_DIR;
-    cfg.on_rfcomm_ready = on_rfcomm_ready;
-    cfg.on_rfcomm_closed = NULL;
-    g_wl = wl_wireless_start(wlan, bt, &cfg);
-    if (!g_wl) {
-        const char *step = wl_wireless_failed_step();
-        LOGE(TAG, "the radio did not come up: %s", step ? step : "unknown");
-        g_link->reason = AA_WLAN_FAIL_RADIO;
-        link_state(AA_WLAN_FAILED);
-        wl_rtl_qnx_close(qnx);
-        return 3;
-    }
-    LOGI(TAG, "the access point is up: %s, channel %d", wl_wireless_ssid(g_wl),
-         wl_wireless_channel(g_wl));
-    link_state(AA_WLAN_RADIO_UP);
-
-    /* The projection endpoint. The phone connects here after it joined the
-     * access point. */
-    listen_fd = wl_sock_tcp_listen(0, WPP_PROJECTION_PORT, &bound_port);
-    g_bound_port = (uint16_t)bound_port;
-    if (listen_fd < 0) {
-        LOGE(TAG, "cannot listen on the port %d", WPP_PROJECTION_PORT);
-        g_link->reason = AA_WLAN_FAIL_PORT;
-        link_state(AA_WLAN_FAILED);
-        wl_wireless_stop(g_wl);
-        wl_rtl_qnx_close(qnx);
-        return 4;
-    }
-    LOGI(TAG, "waiting for the phone on the port %d", bound_port);
-
-    /* The radio stays up until the plugin stops the helper: the phone may join
-     * the access point again, and a second session may follow the first one. */
     for (;;) {
         struct wl_addr peer;
+        int end = WAIT_RUNNING;
         int fd = wl_sock_accept(listen_fd, 1000, &peer);
-        if (fd == WL_SOCK_ACCEPT_TIMEOUT) {
-            if (g_stop != 0) {
-                break;
-            }
-            if (wl_wireless_dongle_gone(g_wl)) {
-                /* The dongle was unplugged: nothing can come back over it, and
-                 * the helper waits for a phone that can never arrive. The plugin
-                 * starts a new one, which waits for the dongle the same way. */
-                LOGE(TAG, "the dongle is gone: the helper ends");
-                if (g_link != NULL) {
-                    g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
-                }
-                link_state(AA_WLAN_FAILED);
-                break;
-            }
-            continue;
-        }
         if (fd < 0) {
-            if (g_stop != 0) {
+            /* No connection this time: the wait timed out, or the accept
+             * failed. Either way the same question is asked, and the radio
+             * knows at once whether the dongle has gone: nothing can come back
+             * over a dongle that is not there. */
+            end = wait_end(g_link->state, wl_wireless_dongle_gone(g_wl), g_stop, 1);
+            if (end == WAIT_STOPPED) {
                 break;
             }
-            LOGW(TAG, "cannot take the phone's connection: %d", errno);
-            wl_nap_ms(200);
+            if (end == WAIT_DONGLE_GONE) {
+                end_for_the_dongle(&exit_code);
+                break;
+            }
+            if (fd != WL_SOCK_ACCEPT_TIMEOUT) {
+                LOGW(TAG, "cannot take the phone's connection: %d", errno);
+                wl_nap_ms(200);
+            }
             continue;
         }
         g_sock = fd;
@@ -589,19 +649,33 @@ int main(int argc, char **argv)
             continue;
         }
         /* The state comes after the threads: a session that finds the phone on
-         * the line must find the pumps that carry its bytes. */
+         * the line must find the posts that carry its bytes. */
         link_state(AA_WLAN_PHONE_IN);
         /* Wait for the phone to go. Only the helper writes the state: the session
-         * does not know whether the phone is still on the line. */
-        while ((g_link->state == AA_WLAN_PHONE_IN) && (g_stop == 0)) {
+         * does not know whether the phone is still on the line.
+         *
+         * The radio is asked as well: the dongle can go away under a session,
+         * and then the phone is out of reach, but the connection stays up until
+         * the keep-alive of the socket gives up, a minute and a half later. The
+         * radio knows at once, so the helper must not wait for the phone. */
+        for (;;) {
+            end = wait_end(g_link->state, wl_wireless_dongle_gone(g_wl), g_stop, 0);
+            if (end != WAIT_RUNNING) {
+                break;
+            }
             wl_nap_ms(200);
         }
-        if (g_stop != 0) {
-            break;
+        if (end == WAIT_DONGLE_GONE) {
+            end_for_the_dongle(&exit_code);
         }
-        /* The phone is gone: close the connection and wait for the next one. */
-        LOGI(TAG, "the phone is gone: waiting for the next one");
-        link_state(AA_WLAN_PHONE_OUT);
+        else if (end == WAIT_PHONE_GONE) {
+            /* The phone is gone: close the connection and wait for the next one. */
+            LOGI(TAG, "the phone is gone: waiting for the next one");
+            link_state(AA_WLAN_PHONE_OUT);
+        }
+        /* The teardown, in every case: the plugin stopping the helper ends the
+         * session as well, and the socket may not be closed while a thread
+         * waits on it. */
         g_conn_end = 1;
         if (g_sock >= 0) {
             /* The shutdown wakes the thread that waits in select() on the
@@ -621,7 +695,107 @@ int main(int argc, char **argv)
             wl_sock_close(g_sock);
             g_sock = -1;
         }
+        if (end != WAIT_PHONE_GONE) {
+            /* The plugin stopped the helper, or the radio is gone: there is
+             * nothing left to wait for. */
+            break;
+        }
     }
+    return exit_code;
+}
+
+int main(int argc, char **argv)
+{
+    struct rtl_usb *wlan = NULL;
+    struct bt_hci_usb *bt = NULL;
+    struct wl_rtl_qnx *qnx;
+    struct wl_wireless_cfg cfg;
+    int64_t deadline;
+    int bound_port = 0;
+    int listen_fd = -1;
+    /* Why the helper ends. The plugin reads it: it decides how long to wait
+     * before it starts another one. */
+    int exit_code = AA_WLAN_EXIT_STOPPED;
+
+    wl_log_threshold = WL_LOG_INFO;
+
+    /* The plugin stops the helper with SIGTERM: the radio must go down in an
+     * orderly way, not with the process in the middle of a transfer. */
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+
+    /* The plugin starts the helpers the same way: argv[1] is the command,
+     * argv[2] the log file (it gives it when logging is on). Without one the
+     * helper writes beside the other logs, so that a test in a car leaves a
+     * trace even when the logging of the plugin is off. */
+    {
+        const char *logp = (argc > 2) ? argv[2] : 0;
+        if (logp == 0 || logp[0] == '\0') {
+            logp = AAP_LOGDIR "/aawireless.log";
+        }
+        mkdir(AAP_LOGDIR, 0755);
+        g_logf = fopen(logp, "a");
+        if (g_logf != NULL) {
+            wl_log_sink = log_to_file;
+        }
+        else {
+            LOGW(TAG, "cannot open the log file %s", logp);
+        }
+    }
+
+    if (link_open() != 0) {
+        return AA_WLAN_EXIT_LINK;
+    }
+    link_state(AA_WLAN_STARTING);
+    LOGI(TAG, "the wireless helper starts");
+
+    /* The dongle. */
+    deadline = wl_now_ms() + DONGLE_WAIT_MS;
+    qnx = wl_rtl_qnx_open(deadline, 0, &wlan, &bt);
+    if (!qnx) {
+        LOGE(TAG, "no Wi-Fi dongle");
+        g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
+        link_state(AA_WLAN_FAILED);
+        return AA_WLAN_EXIT_NO_DONGLE;
+    }
+
+    /* The access point, the address service and the Bluetooth stack. */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.name = AP_SSID;
+    cfg.fw_dir = FW_DIR;
+    cfg.state_dir = STATE_DIR;
+    cfg.on_rfcomm_ready = on_rfcomm_ready;
+    cfg.on_rfcomm_closed = NULL;
+    g_wl = wl_wireless_start(wlan, bt, &cfg);
+    if (!g_wl) {
+        const char *step = wl_wireless_failed_step();
+        LOGE(TAG, "the radio did not come up: %s", step ? step : "unknown");
+        g_link->reason = AA_WLAN_FAIL_RADIO;
+        link_state(AA_WLAN_FAILED);
+        wl_rtl_qnx_close(qnx);
+        return AA_WLAN_EXIT_RADIO;
+    }
+    LOGI(TAG, "the access point is up: %s, channel %d", wl_wireless_ssid(g_wl),
+         wl_wireless_channel(g_wl));
+    link_state(AA_WLAN_RADIO_UP);
+
+    /* The projection endpoint. The phone connects here after it joined the
+     * access point. */
+    listen_fd = wl_sock_tcp_listen(0, WPP_PROJECTION_PORT, &bound_port);
+    g_bound_port = (uint16_t)bound_port;
+    if (listen_fd < 0) {
+        LOGE(TAG, "cannot listen on the port %d", WPP_PROJECTION_PORT);
+        g_link->reason = AA_WLAN_FAIL_PORT;
+        link_state(AA_WLAN_FAILED);
+        wl_wireless_stop(g_wl);
+        wl_rtl_qnx_close(qnx);
+        return AA_WLAN_EXIT_PORT;
+    }
+    LOGI(TAG, "waiting for the phone on the port %d", bound_port);
+
+    /* The radio stays up until the plugin stops the helper: the phone may join
+     * the access point again, and a second session may follow the first one. */
+    exit_code = helper_serve(listen_fd);
 
     g_stop = 1;
     g_conn_end = 1;
@@ -635,8 +809,11 @@ int main(int argc, char **argv)
     /* The answering of the hands-free profile reads from a channel of the
      * Bluetooth stack: it has to stop before the stack goes. */
     aa_hfp_stop();
+    /* The readers of the Bluetooth channels are detached, and their channels
+     * live inside the stack: it may not be torn down under them. */
+    readers_wait();
     wl_wireless_stop(g_wl);
     wl_rtl_qnx_close(qnx);
     LOGI(TAG, "the wireless helper ends");
-    return 0;
+    return exit_code;
 }
