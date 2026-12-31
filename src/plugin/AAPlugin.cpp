@@ -2629,6 +2629,7 @@ static const char *wlan_fail_text(unsigned reason)
     switch (reason) {
     case AA_WLAN_FAIL_NO_DONGLE: return "Wi-Fi: no dongle in the port";
     case AA_WLAN_FAIL_NO_USB:    return "Wi-Fi: the USB stack is not up";
+    case AA_WLAN_FAIL_BT:        return "Wi-Fi: the dongle's Bluetooth did not open";
     case AA_WLAN_FAIL_RADIO:     return "Wi-Fi: the radio did not come up";
     case AA_WLAN_FAIL_PORT:     return "Wi-Fi: the port could not be opened";
     case AA_WLAN_FAIL_REFUSED:  return "Wi-Fi: the phone refused the projection";

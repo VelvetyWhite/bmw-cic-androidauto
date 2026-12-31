@@ -780,10 +780,19 @@ int main(int argc, char **argv)
     deadline = wl_now_ms() + DONGLE_WAIT_MS;
     qnx = wl_rtl_qnx_open(deadline, 0, &wlan, &bt);
     if (!qnx) {
-        /* Two failures, two words: the USB stack that did not answer is not a
-         * dongle missing from the port. Both keep the short wait, since the
-         * stack of a CIC that has just booted comes up by itself (about 45 s,
-         * AALOGS/client). */
+        /* Three failures, three words: the USB stack that did not answer, a
+         * Bluetooth that did not open, and a dongle missing from the port.
+         * The first two are not a broken setup — the stack of a CIC that has
+         * just booted comes up by itself (about 45 s, AALOGS/client), and a
+         * busy interface is free a moment later — except Bluetooth, which
+         * leaves the helper with nothing it can do: it ends, and the plugin
+         * starts another one five seconds later. */
+        if (wl_rtl_qnx_fail_bt() != 0) {
+            LOGE(TAG, "the dongle's Bluetooth did not open: ending");
+            g_link->reason = AA_WLAN_FAIL_BT;
+            link_state(AA_WLAN_FAILED);
+            return AA_WLAN_EXIT_RADIO;
+        }
         if (wl_rtl_qnx_fail_no_usb() != 0) {
             LOGE(TAG, "the USB stack is not up: the dongle was not searched for");
             g_link->reason = AA_WLAN_FAIL_NO_USB;

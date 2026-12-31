@@ -31,6 +31,9 @@
 
 #define MAX_INST 32
 #define CTL_TIMEOUT_MS 2000
+/* The Bluetooth interface can be busy for a moment while io-usb enumerates a
+ * dongle that has just appeared (AALOGS/21). Ten tries, 200 ms apart. */
+#define BT_ATTACH_TRIES 10
 /* A bulk OUT takes well under 1 ms when the chip has room. On B1107-501-1121A an occasional bulk OUT can fail to
  * complete until aborted, after which traffic resumes; 500 ms is well beyond any normal wait for free TX pages
  * without stalling Wi-Fi for seconds. */
@@ -99,10 +102,18 @@ static usbd_device_instance_t g_open_dev;
 static int g_has_open;
 /* The last open found no USB stack at all: the dongle was never searched for. */
 static volatile int g_fail_no_usb;
+/* The last open found the dongle but its Bluetooth did not open: a helper
+ * without Bluetooth can never start a session. */
+static volatile int g_fail_bt;
 
 int wl_rtl_qnx_fail_no_usb(void)
 {
     return g_fail_no_usb;
+}
+
+int wl_rtl_qnx_fail_bt(void)
+{
+    return g_fail_bt;
 }
 
 static int same_dev(const usbd_device_instance_t *a, const usbd_device_instance_t *b)
@@ -483,6 +494,27 @@ struct wl_rtl_qnx {
     struct rtl_pipe *bt_acl_out;
 };
 
+/* Lets go of a Bluetooth interface whose pipes did not all open, so the next
+ * try starts from nothing. */
+static void bt_drop(struct wl_rtl_qnx *r)
+{
+    pipe_close(r->bt_evt);
+    pipe_close(r->bt_acl_in);
+    pipe_close(r->bt_acl_out);
+    r->bt_evt = NULL;
+    r->bt_acl_in = NULL;
+    r->bt_acl_out = NULL;
+    if (r->bt_ctl) {
+        usbd_close_pipe(r->bt_ctl);
+        r->bt_ctl = NULL;
+    }
+    if (r->bt_dev) {
+        usbd_detach(r->bt_dev);
+        r->bt_dev = NULL;
+    }
+    memset(&r->bt, 0, sizeof r->bt);
+}
+
 static int qnx_reg_read(struct rtl_usb *u, uint16_t addr, uint8_t len, uint32_t *val)
 {
     struct wl_rtl_qnx *r = (struct wl_rtl_qnx *)u;
@@ -636,6 +668,7 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
     if (bt_out)
         *bt_out = NULL;
     g_fail_no_usb = 0;
+    g_fail_bt = 0;
 
     /* The USB stack of a CIC that has just booted is not there yet: the log of
      * a tester (AALOGS/client) shows io-usb answering about 45 s after the
@@ -771,12 +804,25 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
     r->wlan.bulk_in = qnx_wlan_in;
     r->wlan.close = noop_wlan_close;
 
-    /* Attach BT HCI interface (Interface 0) if present */
+    /* Attach BT HCI interface (Interface 0). It can be busy for a moment
+     * while io-usb finishes enumerating a dongle that has just appeared
+     * (AALOGS/21: attach rc=16, EBUSY, 94 ms after the inserts), so the attach
+     * is asked for again for a moment. A helper without Bluetooth can never
+     * start a session — no WPP, no phone — so a Bluetooth that never opens
+     * fails the open instead of leaving an access point that nobody can use. */
     if (has_bt) {
-        pthread_mutex_lock(&g_conn_lock);
-        rc = g_conn ? usbd_attach(g_conn, &bt_in, 0, &r->bt_dev) : ESRCH;
-        pthread_mutex_unlock(&g_conn_lock);
-        if (rc == EOK && r->bt_dev) {
+        for (int attempt = 0; (attempt < BT_ATTACH_TRIES) && (r->bt.send_cmd == NULL); attempt++) {
+            if (attempt > 0)
+                sleep_ms(200);
+            dnode = NULL;
+            inode = NULL;
+            pthread_mutex_lock(&g_conn_lock);
+            rc = g_conn ? usbd_attach(g_conn, &bt_in, 0, &r->bt_dev) : ESRCH;
+            pthread_mutex_unlock(&g_conn_lock);
+            if (rc != EOK || !r->bt_dev) {
+                r->bt_dev = NULL;   /* nothing was attached: nothing to detach */
+                continue;
+            }
             dd = usbd_device_descriptor(r->bt_dev, &dnode);
             if (dd && usbd_open_pipe(r->bt_dev, (usbd_descriptors_t *)dd, &r->bt_ctl) == EOK &&
                 usbd_interface_descriptor(r->bt_dev, (_uint8)bt_in.config, (_uint8)bt_in.iface, 0,
@@ -800,12 +846,21 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
                 r->bt.send_acl = qnx_bt_acl_out;
                 r->bt.recv_acl = qnx_bt_acl_in;
                 r->bt.close = noop_bt_close;
+            } else {
+                LOGE(TAG, "Bluetooth if=%u did not open (attach rc=%d): asking again",
+                     (unsigned)bt_in.iface, rc);
+                bt_drop(r);
             }
         }
-        if (!r->bt.send_cmd)
-            LOGE(TAG, "Bluetooth if=%u did not open: attach rc=%d, control %s, events %s, ACL in %s, out %s",
-                 (unsigned)bt_in.iface, rc, r->bt_ctl ? "ok" : "-", r->bt_evt ? "ok" : "-",
-                 r->bt_acl_in ? "ok" : "-", r->bt_acl_out ? "ok" : "-");
+        if (!r->bt.send_cmd) {
+            LOGE(TAG, "the dongle's Bluetooth did not open after %d tries", BT_ATTACH_TRIES);
+            g_fail_bt = 1;
+            goto fail;
+        }
+    } else {
+        LOGE(TAG, "the dongle has no Bluetooth interface");
+        g_fail_bt = 1;
+        goto fail;
     }
 
     LOGI(TAG, "attached RTL8821CU %04x:%04x: WLAN if=%u (%d bulk-OUT), BT=%s",
@@ -859,6 +914,7 @@ int wl_rtl_qnx_watch_start(void (*arrived)(void *user), void *user)
 void wl_rtl_qnx_watch_stop(void) {}
 int wl_rtl_qnx_present(void) { return 0; }
 int wl_rtl_qnx_fail_no_usb(void) { return 1; }   /* a host has no io-usb */
+int wl_rtl_qnx_fail_bt(void) { return 0; }
 int wl_rtl_qnx_probe(int wait_ms)
 {
     (void)wait_ms;

@@ -36,6 +36,10 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
 /* 1 when the last open failed because io-usb never answered: the dongle was
  * not searched for, so it must not be reported as missing from the port. */
 int wl_rtl_qnx_fail_no_usb(void);
+/* 1 when the last open found the dongle but its Bluetooth did not open: the
+ * wireless helper is useless without it, so the open fails rather than
+ * leaving an access point that can never be used. */
+int wl_rtl_qnx_fail_bt(void);
 void wl_rtl_qnx_close(struct wl_rtl_qnx *r);
 
 #endif

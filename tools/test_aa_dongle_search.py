@@ -6,10 +6,13 @@ after its connect_wait (5 s), and the helper used to report that as a dongle
 missing from the port — a different failure, with a different cause and a
 different thing for the user to do.
 
-The rule has two halves. The search asks for the stack again until its
+The rule has three halves. The search asks for the stack again until its
 deadline instead of giving up on the first answer, and when the stack never
 came up the helper says so: the reason is its own, and the page says the USB
-stack is not up, not that the dongle is missing.
+stack is not up, not that the dongle is missing. And the Bluetooth interface of
+the dongle, which io-usb can hold busy for a moment while it enumerates a
+dongle that has just appeared (AALOGS/21, attach rc=16 EBUSY), is asked for
+again before the open gives up: a helper without it can never start a session.
 
 None of this can run on a host: it needs io-usb. What is held here is the
 wiring, read from the sources, and the words: every reason the helper can
@@ -46,10 +49,33 @@ assert "int wl_rtl_qnx_fail_no_usb(void)" in USB_H, "the question is not declare
 # 3. The helper asks, and the two failures get their two reasons. The exit
 #    code stays the same: a stack late from the boot is not a broken setup.
 helper = HELPER[HELPER.index("qnx = wl_rtl_qnx_open("):]
-helper = helper[:helper.index("link_state(AA_WLAN_FAILED);")]
+helper = helper[:helper.index("/* The access point, the address service")]
 assert "wl_rtl_qnx_fail_no_usb()" in helper, "the helper does not ask why the open failed"
 assert "AA_WLAN_FAIL_NO_USB" in helper and "AA_WLAN_FAIL_NO_DONGLE" in helper, \
     "the two failures do not get their two reasons"
+
+# 3b. The Bluetooth interface is asked for again, and a Bluetooth that never
+#     opens fails the open: a helper without it can never start a session, and
+#     the supervisor must get a dead helper to restart, not a healthy one that
+#     can do nothing (AALOGS/21: BT=absent, the page said "waiting for the
+#     phone" for eighty-five seconds).
+open_full = USB_C[USB_C.index("struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t"):
+                  USB_C.index("void wl_rtl_qnx_close(struct wl_rtl_qnx *r)")]
+bt = open_full[open_full.index("if (has_bt) {"):open_full.index("attached RTL8821CU")]
+assert "bt_drop(r);" in bt, "a try that did not open is not let go before the next"
+assert re.search(r"for \(int attempt = 0;\s*\(attempt < BT_ATTACH_TRIES\).*?sleep_ms\(200\)", bt, re.S), \
+    "the Bluetooth attach is not asked for more than once"
+never = bt.index("if (!r->bt.send_cmd) {")
+assert "g_fail_bt = 1;" in bt[never:bt.index("} else {", never)], \
+    "the Bluetooth failure is not remembered"
+assert "g_fail_bt = 1;" in bt[bt.index("} else {", bt.index("if (has_bt) {")):], \
+    "a dongle without a Bluetooth interface does not fail the open"
+assert "int wl_rtl_qnx_fail_bt(void)" in USB_C and "int wl_rtl_qnx_fail_bt(void)" in USB_H, \
+    "the Bluetooth failure cannot be asked about"
+btb = HELPER[HELPER.index("wl_rtl_qnx_fail_bt() != 0) {"):
+             HELPER.index("wl_rtl_qnx_fail_no_usb() != 0) {")]
+assert "AA_WLAN_FAIL_BT" in btb and "return AA_WLAN_EXIT_RADIO;" in btb, \
+    "the Bluetooth failure is not shown, or does not make the helper end"
 after = HELPER[HELPER.index("qnx = wl_rtl_qnx_open("):]
 assert re.search(r"link_state\(AA_WLAN_FAILED\);\s*return AA_WLAN_EXIT_NO_DONGLE;", after), \
     "the stack failure does not keep the short wait"
@@ -66,4 +92,4 @@ for reason in reasons:
     assert reason in texts, "AA_WLAN_FAIL_%s has no text on the page" % reason
     assert texts[reason] in keys, "%r has no row of translations" % texts[reason]
 
-print("PASS the dongle search: it waits for the stack, and the two failures have their words")
+print("PASS the dongle search: it waits for the stack, and every failure has its words")

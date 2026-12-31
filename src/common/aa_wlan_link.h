@@ -53,6 +53,7 @@ enum {
     AA_WLAN_FAIL_REFUSED = 4,     /* the phone refused the projection */
     AA_WLAN_FAIL_THREADS = 5,     /* the threads of the connection did not start */
     AA_WLAN_FAIL_NO_USB = 6,      /* the USB stack did not answer: the dongle was not searched for */
+    AA_WLAN_FAIL_BT = 7,          /* the dongle's Bluetooth did not open: no session is possible */
 };
 
 /* The exit code of the helper. The plugin reads it to know how long to wait
