@@ -1880,6 +1880,23 @@ static void wlan_backoff_reset(void)
     g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
 }
 
+/* Whether the wait before the next start is over.
+ *
+ * The clock is a long, and a long is 32 bits on the SH4: it wraps after
+ * twenty-four days of uptime. Two absolute times compared across that wrap
+ * would hold a retry back by nearly the whole period, so the difference is
+ * compared, as everywhere else in this file. The mask keeps the answer the
+ * same on a host, where a long is 64 bits. */
+static bool wlan_retry_due(void)
+{
+    unsigned long left;
+    if (!g_wlan_retry_at) {
+        return false;
+    }
+    left = (unsigned long)(mono_ms() - g_wlan_retry_at) & 0xffffffffUL;
+    return left < 0x80000000UL;   /* the deadline is behind us, not ahead */
+}
+
 /* The supervisor of the helper: one tick of it.
  *
  * The aux thread calls this every tenth of a second. It watches the helper,
@@ -1953,7 +1970,7 @@ static void wlan_supervise(void)
             wlan_stop();       /* the setting is off: the helper goes */
         }
     }
-    if (g_wlan_pid <= 0 && g_wlan_retry_at && (long)mono_ms() >= g_wlan_retry_at) {
+    if (g_wlan_pid <= 0 && wlan_retry_due()) {
         g_wlan_retry_at = 0;
         if (wlan_launch() == 0) {
             alog("Wi-Fi: the helper is started");

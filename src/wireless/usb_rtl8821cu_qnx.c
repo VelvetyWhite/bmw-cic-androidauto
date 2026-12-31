@@ -669,6 +669,26 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
     }
 
     if (!has_wlan) {
+        /* What io-usb reported, so that a "no dongle" on the screen is read
+         * from the log and not guessed: no device at all is a USB host that
+         * does not re-enumerate (the physical replug is the rescan), and a
+         * device with another class is a dongle form this driver does not
+         * know — including a CD-ROM form that stayed after the eject. */
+        pthread_mutex_lock(&g_mx);
+        if (g_ninst == 0) {
+            LOGE(TAG, "no Wi-Fi dongle: io-usb reports no Realtek device");
+        } else {
+            LOGE(TAG, "no Wi-Fi dongle: %d Realtek device(s), none of them the WLAN interface",
+                 g_ninst);
+            for (int i = 0; i < g_ninst; i++) {
+                const usbd_device_instance_t *e = &g_inst[i];
+                LOGE(TAG, "  %04x:%04x path=%u devno=%u if=%u class=%02x/%02x/%02x",
+                     (unsigned)e->ident.vendor, (unsigned)e->ident.device, (unsigned)e->path,
+                     (unsigned)e->devno, (unsigned)e->iface, (unsigned)e->ident.dclass,
+                     (unsigned)e->ident.subclass, (unsigned)e->ident.protocol);
+            }
+        }
+        pthread_mutex_unlock(&g_mx);
         conn_put();
         return NULL;
     }

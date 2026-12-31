@@ -582,6 +582,33 @@ int main(void)
     wlan_supervise();
     assert(g_wlan_retry_at == now_ms + 5000);
 
+    /* 14. The clock wraps. A long is 32 bits on the CIC, and the clock of the
+     * helper is one: after twenty-four days of uptime it starts over, and two
+     * absolute times compared across that wrap hold a retry back for nearly
+     * the whole period. The wait is compared as a difference, and a difference
+     * survives the wrap.
+     *
+     * The values here are the ones a wider long would hold: the deadline is
+     * one that the clock passes just after its own wrap. */
+    setting_on = true;
+    g_wlan_pid = 0;
+    exit_codes.clear();
+    g_wlan_backoff_ms = WLAN_BACKOFF_FIRST_MS;
+    launches = 0;
+    {
+        const long wrap = 0x100000000L;    /* where the 32 bits start over */
+        g_wlan_retry_at = 1000;            /* the deadline, after the wrap */
+        now_ms = wrap - 500;               /* the clock, before it */
+        wlan_supervise();
+        assert(launches == 0);             /* the deadline is the whole wrap ahead */
+        now_ms = wrap + 500;               /* past the wrap, not yet at the deadline */
+        wlan_supervise();
+        assert(launches == 0);
+        now_ms = wrap + 1500;              /* the deadline is behind the clock */
+        wlan_supervise();
+        assert(launches == 1);
+    }
+
     printf("wlan_lifecycle: the helper ends when the radio dies, and the wait grows\n");
     return 0;
 }

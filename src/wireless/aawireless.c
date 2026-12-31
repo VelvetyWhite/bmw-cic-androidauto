@@ -180,6 +180,28 @@ static void wl_nap_ms(int ms)
 
 /* ---- the shared link ---- */
 
+/* One helper owns the dongle and the link. A second one — a helper left behind
+ * by a plugin that died, or two starts too close together — would reset the
+ * rings under the first and drive the dongle at the same time.
+ *
+ * The claim is a write lock on the link's own file. The kernel gives it back
+ * when the process ends, however it ends, so a helper killed by a signal
+ * cannot leave the link claimed. Where the file system has no locks the helper
+ * goes on without one and says so: the claim is an addition, not a
+ * dependency. */
+static int link_claim(int fd)
+{
+    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
+    if (fcntl(fd, F_SETLK, &fl) == 0) {   /* the whole file */
+        return 0;
+    }
+    if ((errno == EACCES) || (errno == EAGAIN)) {
+        return -1;  /* another helper holds it */
+    }
+    LOGW(TAG, "the link cannot be locked (errno %d): going on without the claim", errno);
+    return 0;
+}
+
 static int link_open(void)
 {
     int fd;
@@ -188,6 +210,11 @@ static int link_open(void)
     fd = shm_open(AA_WLAN_LINK_NAME, O_RDWR | O_CREAT, AA_WLAN_LINK_MODE);
     if (fd < 0) {
         LOGE(TAG, "cannot open the link %s", AA_WLAN_LINK_NAME);
+        return -1;
+    }
+    if (link_claim(fd) != 0) {
+        LOGE(TAG, "another helper holds the link: this one ends");
+        close(fd);
         return -1;
     }
     if (ftruncate(fd, AA_WLAN_BYTES) < 0) {
