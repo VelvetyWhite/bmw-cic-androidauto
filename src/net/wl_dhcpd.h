@@ -1,9 +1,9 @@
 /*
- * Minimal single-client DHCPv4 server for the wireless CarPlay SoftAP.
+ * Minimal single-client DHCPv4 server for the wireless SoftAP.
  *
  * Assigns a fixed client IPv4 address (e.g. 192.168.50.2) with subnet mask
- * 255.255.255.0 and NO default router or DNS options so iOS keeps cellular
- * data active while connected to the CarPlay Wi-Fi network.
+ * 255.255.255.0 and NO default router or DNS options so the phone keeps its cellular
+ * data active while it is connected to the car's Wi-Fi network.
  *
  * Pure packet logic (wl_dhcpd_process) is exposed separately from the lwIP
  * UDP PCB binding (wl_dhcpd_start/stop) for unit testing.

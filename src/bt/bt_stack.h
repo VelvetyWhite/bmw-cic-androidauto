@@ -1,7 +1,7 @@
 /*
- * Minimal Classic BR/EDR Bluetooth stack for Wireless CarPlay iAP2 bootstrap:
+ * Minimal Classic BR/EDR Bluetooth stack for the wireless Android Auto bootstrap:
  *   - Optional RTL8821C patchram (bt_rtl_fw)
- *   - HCI init (local name, CoD, SSP Just Works, CarPlay EIR UUID, scan enable)
+ *   - HCI init (local name, CoD, SSP Just Works, Android Auto EIR UUID, scan enable)
  *   - Persistent link keys (<state_dir>/bt_bonds.txt)
  *   - Incoming phone pairing/connection + outgoing auto-page to bonded phones
  *   - L2CAP Basic Mode + SDP server/client + RFCOMM -> struct wl_stream

@@ -741,7 +741,7 @@ static void cam_arm() {
              mvt && mvt[lm_slot(18)] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
              *(const unsigned long*)(b->commit + 4) == b->commit_sig1 &&
              dvt && dvt[11] == b->draw_begin && dvt[9] == b->draw_end;
-    alog_val("camera guard armed (CarPlay port's checks)", ok);
+    alog_val("camera guard armed", ok);
     if (ok) g_cam_b = b;
 }
 /* the active application (word 15 of the application manager), -1 unknown */

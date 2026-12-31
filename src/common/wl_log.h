@@ -19,7 +19,7 @@ extern enum wl_log_level wl_log_threshold;
 #define WL_LOG_ON(level) ((int)(level) <= (int)wl_log_threshold)
 /* When set, each finished line (no newline) goes here instead of stderr.
  * Called with the log lock held: do not log from it. The CIC build sets it,
- * since libcarplay runs inside HmiMain there and stderr is not ours. */
+ * since the plugin runs inside HmiMain and stderr is not ours. */
 extern void (*wl_log_sink)(const char *line);
 
 void wl_log(enum wl_log_level level, const char *tag, const char *fmt, ...)

@@ -1,6 +1,6 @@
 /*
  * Minimal WPA2-PSK (RSN / AES-CCMP / HMAC-SHA1-128) 4-way EAPOL-Key
- * authenticator for the single-client wireless CarPlay SoftAP.
+ * authenticator for the single-client wireless SoftAP.
  *
  * Uses existing mbedTLS (HMAC-SHA1 + AES-128-ECB for RFC 3394 Key Wrap).
  * PMK is precomputed once from (SSID, passphrase) at AP startup.

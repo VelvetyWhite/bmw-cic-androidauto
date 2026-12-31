@@ -1,6 +1,7 @@
 /*
- * Wireless CarPlay transport controller: ties RTL8821CU WLAN SoftAP, lwIP
- * dual-stack Ethernet netif, DHCPv4, mDNS/Bonjour, and BR/EDR BT RFCOMM together.
+ * Wireless transport controller: ties the RTL8821CU WLAN SoftAP, the lwIP
+ * dual-stack Ethernet netif, the DHCPv4 server, the sockets and the BR/EDR
+ * Bluetooth stack together.
  */
 #include "wl_wireless.h"
 
@@ -804,7 +805,7 @@ struct wl_wireless *wl_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
             goto cancelled;
         bt_stack_open(w->bt);
     }
-    LOGI(TAG, "Wireless CarPlay transport up: SSID='%s' ch=%u (%u MHz) IP=%s BT=%s", w->ssid,
+    LOGI(TAG, "Wireless transport up: SSID='%s' ch=%u (%u MHz) IP=%s BT=%s", w->ssid,
          (unsigned)w->channel, (unsigned)w->bw_mhz, wl_net_eth_ipv4_text(w->net),
          w->bt ? "on" : "none");
     g_failed = "";

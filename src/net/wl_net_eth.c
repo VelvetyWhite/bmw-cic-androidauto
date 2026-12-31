@@ -1,5 +1,5 @@
 /*
- * Raw-Ethernet dual-stack lwIP netif for the wireless CarPlay SoftAP.
+ * Raw-Ethernet dual-stack lwIP netif for the wireless SoftAP.
  */
 #include "wl_net_eth.h"
 
