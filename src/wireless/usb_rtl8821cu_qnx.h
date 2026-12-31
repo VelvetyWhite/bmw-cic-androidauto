@@ -33,6 +33,9 @@ int wl_rtl_qnx_probe(int wait_ms);
  * vendor-specific FF/FF/FF WLAN interface. Returns NULL on error/timeout. */
 struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
                                    struct rtl_usb **wlan_out, struct bt_hci_usb **bt_out);
+/* 1 when the last open failed because io-usb never answered: the dongle was
+ * not searched for, so it must not be reported as missing from the port. */
+int wl_rtl_qnx_fail_no_usb(void);
 void wl_rtl_qnx_close(struct wl_rtl_qnx *r);
 
 #endif

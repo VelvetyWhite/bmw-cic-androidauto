@@ -780,8 +780,17 @@ int main(int argc, char **argv)
     deadline = wl_now_ms() + DONGLE_WAIT_MS;
     qnx = wl_rtl_qnx_open(deadline, 0, &wlan, &bt);
     if (!qnx) {
-        LOGE(TAG, "no Wi-Fi dongle");
-        g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
+        /* Two failures, two words: the USB stack that did not answer is not a
+         * dongle missing from the port. Both keep the short wait, since the
+         * stack of a CIC that has just booted comes up by itself (about 45 s,
+         * AALOGS/client). */
+        if (wl_rtl_qnx_fail_no_usb() != 0) {
+            LOGE(TAG, "the USB stack is not up: the dongle was not searched for");
+            g_link->reason = AA_WLAN_FAIL_NO_USB;
+        } else {
+            LOGE(TAG, "no Wi-Fi dongle");
+            g_link->reason = AA_WLAN_FAIL_NO_DONGLE;
+        }
         link_state(AA_WLAN_FAILED);
         return AA_WLAN_EXIT_NO_DONGLE;
     }

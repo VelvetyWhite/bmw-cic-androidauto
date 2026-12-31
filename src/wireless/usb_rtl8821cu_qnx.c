@@ -97,6 +97,13 @@ static int g_watching;
 static volatile int g_open_gone;
 static usbd_device_instance_t g_open_dev;
 static int g_has_open;
+/* The last open found no USB stack at all: the dongle was never searched for. */
+static volatile int g_fail_no_usb;
+
+int wl_rtl_qnx_fail_no_usb(void)
+{
+    return g_fail_no_usb;
+}
 
 static int same_dev(const usbd_device_instance_t *a, const usbd_device_instance_t *b)
 {
@@ -622,15 +629,27 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
     usbd_device_instance_t wlan_in, bt_in, cdrom_in;
     int has_wlan = 0, has_bt = 0, has_cdrom = 0, ejected = 0;
     int64_t wlan_since = 0;
+    int stack_up = 0;
 
     if (wlan_out)
         *wlan_out = NULL;
     if (bt_out)
         *bt_out = NULL;
-    if (conn_get() != 0)
-        return NULL;
+    g_fail_no_usb = 0;
 
+    /* The USB stack of a CIC that has just booted is not there yet: the log of
+     * a tester (AALOGS/client) shows io-usb answering about 45 s after the
+     * start, and usbd_connect() giving up after its connect_wait (5 s) until
+     * then. That is not a dongle that fails to appear, so the wait asks again
+     * instead of reporting it as one. */
     while (now_ms() < deadline_ms && !(cancelled && cancelled())) {
+        if (!stack_up) {
+            if (conn_get() != 0) {
+                sleep_ms(200);
+                continue;
+            }
+            stack_up = 1;
+        }
         has_wlan = has_bt = has_cdrom = 0;
         pthread_mutex_lock(&g_mx);
         for (int i = 0; i < g_ninst; i++) {
@@ -666,6 +685,14 @@ struct wl_rtl_qnx *wl_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
         if (has_wlan && now_ms() - wlan_since >= 2000)
             break; /* the interfaces come one by one; this long after WLAN's, Bluetooth's is not coming */
         sleep_ms(200);
+    }
+
+    if (!stack_up) {
+        /* The stack never answered: the dongle was not searched for, and the
+         * screen must not say that it is missing from the port. */
+        LOGE(TAG, "no Wi-Fi dongle: the USB stack never came up (io-usb did not answer)");
+        g_fail_no_usb = 1;
+        return NULL;
     }
 
     if (!has_wlan) {
@@ -831,6 +858,7 @@ int wl_rtl_qnx_watch_start(void (*arrived)(void *user), void *user)
 }
 void wl_rtl_qnx_watch_stop(void) {}
 int wl_rtl_qnx_present(void) { return 0; }
+int wl_rtl_qnx_fail_no_usb(void) { return 1; }   /* a host has no io-usb */
 int wl_rtl_qnx_probe(int wait_ms)
 {
     (void)wait_ms;
