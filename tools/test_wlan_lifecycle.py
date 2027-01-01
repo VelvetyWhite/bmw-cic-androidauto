@@ -199,6 +199,13 @@ static pthread_t helper_thread;
 static aa_wlan_hdr g_link_fake;
 static aa_wlan_hdr *g_link = &g_link_fake;
 
+/* The report of a phone that joined the access point and has not opened the
+ * projection: a line in the log of the helper, and nothing the decisions of
+ * the helper depend on. */
+static unsigned long g_sta_up_at;
+static int g_sta_wait_logged;
+static void phone_wait_report(void) {}
+
 static void apply_events(void)
 {
     /* The helper must end: it waits for the radio, not for the keep-alive of

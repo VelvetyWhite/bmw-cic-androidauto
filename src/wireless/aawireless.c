@@ -367,6 +367,53 @@ static void *rfcomm_reader(void *arg)
     return 0;
 }
 
+/* The phone joined the access point: when, and whether the wait for the
+ * projection was already written in the log. A phone can pass the WPA2
+ * handshake and never open the projection, and then the page says "waiting
+ * for the phone" with the phone already on the network: this says which of
+ * the two halves is missing, without reading the counters. */
+/* A long, and not an int64_t: the callback runs on the thread of the radio,
+ * the report on the one of the connection, and a 32-bit read is one read.
+ * The stamp is truncated, as the supervisor's clock is, and the difference
+ * survives the wrap. */
+static volatile unsigned long g_sta_up_at;   /* 0: the phone is not on the access point */
+static volatile int g_sta_wait_logged;
+
+static void on_phone_on_ap(void *user, const uint8_t sta_mac[6])
+{
+    (void)user;
+    (void)sta_mac;
+    g_sta_up_at = (unsigned long)wl_now_ms();
+    if (g_sta_up_at == 0) {
+        g_sta_up_at = 1;   /* 0 is "not on the access point" */
+    }
+    g_sta_wait_logged = 0;
+}
+
+static void on_phone_left_ap(void *user, const uint8_t sta_mac[6], int why)
+{
+    (void)user;
+    (void)sta_mac;
+    (void)why;
+    g_sta_up_at = 0;
+    g_sta_wait_logged = 0;
+}
+
+static void phone_wait_report(void)
+{
+    unsigned long waited;
+    if ((g_sta_up_at == 0) || (g_sta_wait_logged != 0)) {
+        return;
+    }
+    waited = ((unsigned long)wl_now_ms() - g_sta_up_at) & 0xffffffffUL;
+    if (waited >= 10000UL) {
+        unsigned long secs = waited / 1000UL;
+        LOGE(TAG, "the phone has been on the access point for %d s and has not opened the projection",
+             (int)secs);
+        g_sta_wait_logged = 1;
+    }
+}
+
 static void on_rfcomm_ready(void *user, struct wl_stream *stream, const char *peer_mac,
                            unsigned channel)
 {
@@ -642,9 +689,13 @@ static int helper_serve(int listen_fd)
                 LOGW(TAG, "cannot take the phone's connection: %d", errno);
                 wl_nap_ms(200);
             }
+            phone_wait_report();
             continue;
         }
         g_sock = fd;
+        /* The phone is on the line: the wait on the access point is over. */
+        g_sta_up_at = 0;
+        g_sta_wait_logged = 0;
         link_reset();
         /* The connection has ten seconds to live: the frames of the session are
          * small and often, and Nagle would hold them back. */
@@ -811,6 +862,8 @@ int main(int argc, char **argv)
     cfg.state_dir = STATE_DIR;
     cfg.on_rfcomm_ready = on_rfcomm_ready;
     cfg.on_rfcomm_closed = NULL;
+    cfg.on_sta_authorized = on_phone_on_ap;
+    cfg.on_sta_disconnected = on_phone_left_ap;
     g_wl = wl_wireless_start(wlan, bt, &cfg);
     if (!g_wl) {
         const char *step = wl_wireless_failed_step();
@@ -836,7 +889,12 @@ int main(int argc, char **argv)
         wl_rtl_qnx_close(qnx);
         return AA_WLAN_EXIT_PORT;
     }
-    LOGI(TAG, "waiting for the phone on the port %d", bound_port);
+    /* One line with everything the helper needs to serve a phone: a
+     * capability it lacks is named here, so that it cannot hide inside a
+     * successful start (run 21 came up with BT=none and looked healthy). */
+    LOGI(TAG, "the radio is ready: WLAN ok, Bluetooth %s, access point %s ch %u, waiting for the phone on the port %d",
+         (bt != NULL) ? "ok" : "MISSING", wl_wireless_ssid(g_wl),
+         (unsigned)wl_wireless_channel(g_wl), bound_port);
 
     /* The radio stays up until the plugin stops the helper: the phone may join
      * the access point again, and a second session may follow the first one. */

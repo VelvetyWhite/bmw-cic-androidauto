@@ -92,4 +92,17 @@ for reason in reasons:
     assert reason in texts, "AA_WLAN_FAIL_%s has no text on the page" % reason
     assert texts[reason] in keys, "%r has no row of translations" % texts[reason]
 
+# 5. The two lines that make the next car log tell its own story: one summary
+#    at radio-up that names a missing capability, and one report for a phone
+#    that joined the access point and never opened the projection.
+assert "the radio is ready: WLAN ok, Bluetooth %s" in HELPER, "there is no summary of the radio"
+assert '(bt != NULL) ? "ok" : "MISSING"' in HELPER, "the summary cannot say that Bluetooth is missing"
+assert "cfg.on_sta_authorized = on_phone_on_ap;" in HELPER, "the phone joining the access point is not seen"
+assert "cfg.on_sta_disconnected = on_phone_left_ap;" in HELPER, "the phone leaving the access point is not seen"
+serve = HELPER[HELPER.index("static int helper_serve("):HELPER.index("int main(")]
+assert re.search(r"if \(fd != WL_SOCK_ACCEPT_TIMEOUT\) \{.*?\}\s*phone_wait_report\(\);", serve, re.S), \
+    "the wait for the projection is never reported"
+assert "waited >= 10000" in HELPER and "has not opened the projection" in HELPER, \
+    "the report has no bound, or nothing to say"
+
 print("PASS the dongle search: it waits for the stack, and every failure has its words")
